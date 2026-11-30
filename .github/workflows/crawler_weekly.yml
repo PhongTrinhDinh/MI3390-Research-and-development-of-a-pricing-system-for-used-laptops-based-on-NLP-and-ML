@@ -135,9 +135,9 @@ jobs:
           from src.ml.dataset import load_gold_dataset
           from src.ml.predictor import LaptopPricePredictor
           gold_dir = "./data/features/gold_layer"
-          model_dir = "/model/pricing/latest" if os.path.exists("./model/pricing/latest/catboost_model.cbm") else "./model/pricing"
+          model_dir = "./models/pricing/latest" if os.path.exists("./models/pricing/latest/catboost_model.cbm") else "./model/pricing"
           df = load_gold_dataset(gold_dir)
-          predictor - LaptopPricePredictor
+          predictor = LaptopPricePredictor
           preds_df = pd.DataFrame(predictor.predict_batch(df)).reset_index(drop=True)
           id_cols = [c for c in ["post_id", "target_price"] if c in df.columns]
           out = pd.concat([df[id_cols].reset_index(drop=True), preds_df], axis=1)
