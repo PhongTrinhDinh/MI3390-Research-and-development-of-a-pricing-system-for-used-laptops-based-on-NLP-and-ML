@@ -83,3 +83,80 @@ jobs:
           fi
 
           echo "Đồng bộ AWS S3 Data Lake hoàn tất!"
+
+  ml_pipeline:
+    needs: pipeline
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      
+      - name: Setup Python
+        uses: actions/checkout@v4
+        with:
+          python-version: '3.12'
+
+      - name: Install ML dependencies
+        run: |
+          python -m install --upgrade pip
+          pip install catboost optuna scikit-learn pandas pyarrow numpy python-dotenv
+      
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials&v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION || 'ap-southeast-2' }}
+
+      - name: Pull latest Gold Features from S3
+        env:
+          BUCKET_NAME: ${{ secrets.AWS_S3_BUCKET || 'chotot-laptop-datalake-2026-155079499635-ap-southeast-2-an' }}
+        run: |
+          mkdir -p data/features/gold_layer
+          aws s3 sync s3://${BUCKET_NAME}/gold/latest/ data/features/gold_layer/
+
+      - name: Train ML Pricing Model
+        env:
+          PYTHONPATH: .
+          DATALAKE_GOLD_DIR: ./data/features/gold_layer
+          MODEL_PRICING_DIR: ./models/pricing
+        run: |
+          python -m src.ml.trainer
+
+      - name: Run Batch Prediction
+        env:
+          PYTHONPATH: .
+        run: |
+          mkdir -p data/predictions
+          python - << 'EOF'
+          import os
+          import pandas as pd
+          from src.ml.dataset import load_gold_dataset
+          from src.ml.predictor import LaptopPricePredictor
+          gold_dir = "./data/features/gold_layer"
+          model_dir = "/model/pricing/latest" if os.path.exists("./model/pricing/latest/catboost_model.cbm") else "./model/pricing"
+          df = load_gold_dataset(gold_dir)
+          predictor - LaptopPricePredictor
+          preds_df = pd.DataFrame(predictor.predict_batch(df)).reset_index(drop=True)
+          id_cols = [c for c in ["post_id", "target_price"] if c in df.columns]
+          out = pd.concat([df[id_cols].reset_index(drop=True), preds_df], axis=1)
+          out.to_parquet("data/predictions/predictions_latest.parquet", index=False)
+          print(f"Predicted target for {len(out)} rows.")
+          EOF
+
+      - name: Sync ML Model & Predictions to S3
+        env:
+          BUCKET_NAME: ${{ secrets.AWS_S3_BUCKET || 'chotot-laptop-datalake-2026-155079499635-ap-southeast-2-an' }}
+        run: |
+          DATE_TAG=$(date +'%Y-%m-%d')
+          echo "Đồng bộ CatBoost model & predictions lên S3..."
+          if [ -d "models/pricing" ]; then
+            aws s3 sync models/pricing/ s3://${BUCKET_NAME}/models/pricing/date=${DATE_TAG}/
+            aws s3 sync models/pricing/ s3://${BUCKET_NAME}/models/pricing/latest/ --delete
+          fi
+
+          if [ -f "data/predictions/predictions_latest.parquet" ]; then
+            aws s3 cp data/predictions/predictions_latest.parquet s3://${BUCKET_NAME}/predictions/date=${DATE_TAG}/predictions.parquet
+            aws s3 cp data/predictions/predictions_latest.parquet s3://${BUCKET_NAME}/predictions/latest/predictions.parquet
+          fi
