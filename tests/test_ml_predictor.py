@@ -1,0 +1,82 @@
+import numpy as np
+import pandas as pd
+from catboost import CatBoostRegressor
+
+from src.ml.config import BINARY_COLS, NUMERIC_COLS, CATEGORICAL_COLS
+from src.ml.artifacts import save_model_artifacts
+from src.ml.predictor import LaptopPricePredictor
+
+
+def _make_training_df(n: int = 20):
+    rng = np.random.default_rng(42)
+    rows = []
+    for i in range(n):
+        row = {c: float(rng.integers(0, 2)) for c in BINARY_COLS}
+        row.update({c: float(rng.uniform(4, 32)) for c in NUMERIC_COLS})
+        row.update({c: rng.choice(["dell", "apple", "lenovo"]) for c in CATEGORICAL_COLS})
+        rows.append(row)
+    X = pd.DataFrame(rows)
+    y = np.log1p(5_000_000 + X["ram_gb_imputed"] * 400_000 + rng.normal(0, 200_000, size=n))
+    return X, y
+
+
+def test_predictor_handles_missing_and_unseen_categories(tmp_path):
+    X, y = _make_training_df(20)
+    cols = list(X.columns)
+    model = CatBoostRegressor(iterations=10, depth=3, verbose=False, allow_writing_files=False)
+    model.fit(X, y, cat_features=list(CATEGORICAL_COLS))
+    meta = {
+        "feature_cols": cols,
+        "categorical_cols": list(CATEGORICAL_COLS),
+        "numeric_cols": list(NUMERIC_COLS),
+        "binary_cols": list(BINARY_COLS),
+        "test_metrics": {"rel_error_p80": 0.15},
+    }
+    save_model_artifacts(model, str(tmp_path), meta, cols)
+
+    predictor = LaptopPricePredictor(str(tmp_path))
+    result = predictor.predict_one({"canonical_brand": "unseen_brand", "ram_gb_imputed": 16.0})
+    assert result["predicted_price_vnd"] > 0
+    assert result["fair_price_min_vnd"] <= result["predicted_price_vnd"] <= result["fair_price_max_vnd"]
+
+
+def test_predictor_fills_missing_numeric_with_zero(tmp_path):
+    X, y = _make_training_df(20)
+    cols = list(X.columns)
+    model = CatBoostRegressor(iterations=10, depth=3, verbose=False, allow_writing_files=False)
+    model.fit(X, y, cat_features=list(CATEGORICAL_COLS))
+    meta = {
+        "feature_cols": cols,
+        "categorical_cols": list(CATEGORICAL_COLS),
+        "numeric_cols": list(NUMERIC_COLS),
+        "binary_cols": list(BINARY_COLS),
+        "test_metrics": {"rel_error_p80": 0.15},
+    }
+    save_model_artifacts(model, str(tmp_path), meta, cols)
+
+    predictor = LaptopPricePredictor(str(tmp_path))
+    result = predictor.predict_one({"ram_gb_imputed": 16.0})
+    assert result["predicted_price_vnd"] > 0
+
+
+def test_predictor_batch_returns_dataframe_with_bands(tmp_path):
+    X, y = _make_training_df(10)
+    cols = list(X.columns)
+    model = CatBoostRegressor(iterations=10, depth=3, verbose=False, allow_writing_files=False)
+    model.fit(X, y, cat_features=list(CATEGORICAL_COLS))
+    meta = {
+        "feature_cols": cols,
+        "categorical_cols": list(CATEGORICAL_COLS),
+        "numeric_cols": list(NUMERIC_COLS),
+        "binary_cols": list(BINARY_COLS),
+        "test_metrics": {"rel_error_p80": 0.15},
+    }
+    save_model_artifacts(model, str(tmp_path), meta, cols)
+
+    predictor = LaptopPricePredictor(str(tmp_path))
+    out = predictor.predict_batch(X)
+    assert len(out) == 10
+    for col in ("predicted_log_price", "predicted_price_vnd", "fair_price_min_vnd", "fair_price_max_vnd"):
+        assert col in out.columns
+    assert (out["fair_price_min_vnd"] <= out["predicted_price_vnd"]).all()
+    assert (out["predicted_price_vnd"] <= out["fair_price_max_vnd"]).all()
