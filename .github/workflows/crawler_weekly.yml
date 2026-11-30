@@ -139,10 +139,8 @@ jobs:
           df = load_gold_dataset(gold_dir)
           predictor = LaptopPricePredictor(model_dir)
           preds_df = pd.DataFrame(predictor.predict_batch(df)).reset_index(drop=True)
-          id_cols = [c for c in ["post_id", "target_price"] if c in df.columns]
-          out = pd.concat([df[id_cols].reset_index(drop=True), preds_df], axis=1)
-          out.to_parquet("data/predictions/predictions_latest.parquet", index=False)
-          print(f"Predicted target for {len(out)} rows.")
+          preds_df.to_parquet("data/predictions/predictions_latest.parquet", index=False)
+          print(f"Predicted target for {len(preds_df)} rows.")
           EOF
 
       - name: Sync ML Model & Predictions to S3
