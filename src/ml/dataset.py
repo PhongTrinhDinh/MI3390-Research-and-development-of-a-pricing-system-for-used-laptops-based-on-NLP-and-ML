@@ -24,7 +24,7 @@ def load_gold_dataset(gold_dir: str) -> pd.DataFrame:
 def prepare_features(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
     for c in CATEGORICAL_COLS:
-        df[c] = df[c].fillna('unknown').astype(str)
+        df[c] = df[c].astype('string').fillna('unknown').astype(str)
     for c in NUMERIC_COLS + BINARY_COLS:
         df[c] = pd.to_numeric(df[c], errors='coerce').astype('float32')
     return df[list(FEATURE_COLS)]

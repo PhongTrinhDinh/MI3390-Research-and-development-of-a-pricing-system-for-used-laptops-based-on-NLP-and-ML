@@ -93,7 +93,7 @@ jobs:
         uses: actions/checkout@v4
       
       - name: Setup Python
-        uses: actions/checkout@v4
+        uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
@@ -135,7 +135,7 @@ jobs:
           from src.ml.dataset import load_gold_dataset
           from src.ml.predictor import LaptopPricePredictor
           gold_dir = "./data/features/gold_layer"
-          model_dir = "./models/pricing/latest" if os.path.exists("./models/pricing/latest/catboost_model.cbm") else "./model/pricing"
+          model_dir = "./models/pricing/latest" if os.path.exists("./models/pricing/latest/catboost_model.cbm") else "./models/pricing"
           df = load_gold_dataset(gold_dir)
           predictor = LaptopPricePredictor(model_dir)
           preds_df = pd.DataFrame(predictor.predict_batch(df)).reset_index(drop=True)
@@ -149,9 +149,9 @@ jobs:
         run: |
           DATE_TAG=$(date +'%Y-%m-%d')
           echo "Đồng bộ CatBoost model & predictions lên S3..."
-          if [ -d "models/pricing" ]; then
-            aws s3 sync models/pricing/ s3://${BUCKET_NAME}/models/pricing/date=${DATE_TAG}/
-            aws s3 sync models/pricing/ s3://${BUCKET_NAME}/models/pricing/latest/ --delete
+          if [ -d "models/pricing/latest" ]; then
+            aws s3 sync models/pricing/latest/ s3://${BUCKET_NAME}/models/pricing/date=${DATE_TAG}/
+            aws s3 sync models/pricing/latest/ s3://${BUCKET_NAME}/models/pricing/latest/ --delete
           fi
 
           if [ -f "data/predictions/predictions_latest.parquet" ]; then

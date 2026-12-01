@@ -1,6 +1,7 @@
 from __future__ import annotations
 import argparse, os
 from typing import Any
+import pandas as pd
 from catboost import CatBoostRegressor
 from src.ml.config import TrainingConfig, BINARY_COLS, NUMERIC_COLS, CATEGORICAL_COLS, TARGET_LOG_COL, TARGET_RAW_COL, ID_COL, FEATURE_COLS
 from src.ml.dataset import load_gold_dataset, split_dataset
@@ -28,8 +29,18 @@ def run_training_pipeline(config: TrainingConfig | None = None) -> dict[str, Any
     y_pred_log = model.predict(X_test)
     test_metrics = evaluate_prediction(y_test, y_pred_log, y_raw_test)
     out_dir = os.path.join(config.model_dir, 'latest')
+    numeric_defaults = {
+        c: 0.0 if pd.isna(v) else float(v)
+        for c, v in X_train[list(NUMERIC_COLS)].median().items()
+    }
     metadata = {
-        'schema': {'feature_cols': list(FEATURE_COLS), 'categorical_cols': list(CATEGORICAL_COLS), 'numeric_cols': list(NUMERIC_COLS), 'binary_cols': list(BINARY_COLS)},
+        'schema': {
+            'feature_cols': list(FEATURE_COLS),
+            'categorical_cols': list(CATEGORICAL_COLS),
+            'numeric_cols': list(NUMERIC_COLS),
+            'binary_cols': list(BINARY_COLS),
+            'numeric_defaults': numeric_defaults,
+        },
         'params': tuning.best_params,
         'best_iteration': tuning.best_iteration,
         'test_metrics': test_metrics,

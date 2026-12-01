@@ -94,3 +94,13 @@ def test_split_dataset_y_matches_log1p_y_raw(tmp_path):
     _, _, y_train, _, y_raw_train, _ = split_dataset(loaded, random_state=42)
     expected = np.log1p(y_raw_train.values)
     np.testing.assert_allclose(y_train.values, expected)
+
+
+def test_prepare_features_handles_categorical_dtype_with_nulls():
+    df = _make_sample_gold_df(10)
+    for col in CATEGORICAL_COLS:
+        df[col] = pd.Categorical(df[col])
+    prepared = prepare_features(df)
+    for col in CATEGORICAL_COLS:
+        assert not prepared[col].isna().any()
+        assert (prepared[col] == "unknown").any()

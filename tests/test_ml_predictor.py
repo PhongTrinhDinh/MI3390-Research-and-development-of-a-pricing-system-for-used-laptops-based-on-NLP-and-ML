@@ -80,3 +80,29 @@ def test_predictor_batch_returns_dataframe_with_bands(tmp_path):
         assert col in out.columns
     assert (out["fair_price_min_vnd"] <= out["predicted_price_vnd"]).all()
     assert (out["predicted_price_vnd"] <= out["fair_price_max_vnd"]).all()
+
+
+def test_predictor_uses_schema_numeric_defaults_and_handles_nan_categorical(tmp_path):
+    X, y = _make_training_df(20)
+    cols = list(X.columns)
+    model = CatBoostRegressor(iterations=10, depth=3, verbose=False, allow_writing_files=False)
+    model.fit(X, y, cat_features=list(CATEGORICAL_COLS))
+    numeric_defaults = {c: 16.0 for c in NUMERIC_COLS}
+    meta = {
+        "schema": {
+            "feature_cols": cols,
+            "categorical_cols": list(CATEGORICAL_COLS),
+            "numeric_cols": list(NUMERIC_COLS),
+            "binary_cols": list(BINARY_COLS),
+            "numeric_defaults": numeric_defaults,
+        },
+        "test_metrics": {"rel_error_p80": 0.15},
+    }
+    save_model_artifacts(model, str(tmp_path), meta, cols)
+
+    predictor = LaptopPricePredictor(str(tmp_path))
+    aligned = predictor._align(pd.DataFrame([{"canonical_brand": float("nan"), "ram_gb_imputed": 32.0}]))
+    assert aligned["canonical_brand"].iloc[0] == "unknown"
+    assert aligned["ram_gb_imputed"].iloc[0] == 32.0
+    assert aligned["screen_size_inch_imputed"].iloc[0] == 16.0
+    assert aligned["has_warranty"].iloc[0] == 0.0

@@ -39,6 +39,7 @@ def tune_catboost_bayesian(X, y, config: TrainingConfig, cat_features=None) -> T
             'loss_function': "RMSE",
             'eval_metric': "RMSE",
             'random_seed': config.random_state,
+            'use_best_model': True,
             'allow_writing_files': False,
             'verbose': False,
         }
@@ -49,7 +50,8 @@ def tune_catboost_bayesian(X, y, config: TrainingConfig, cat_features=None) -> T
             model = CatBoostRegressor(**params)
             model.fit(X.iloc[tr_idx], y.iloc[tr_idx], cat_features=cat_features, eval_set=(X.iloc[val_idx], y.iloc[val_idx]), early_stopping_rounds=config.early_stopping_rounds,verbose=False)
             oof[val_idx] = model.predict(X.iloc[val_idx])
-            iters.append(getattr(model, 'best_iteration_', 1))
+            best_iter = getattr(model, 'best_iteration_', None)
+            iters.append((best_iter + 1) if best_iter is not None else 1)
         trial.set_user_attr('best_iteration', int(np.median(iters)))
         return float(root_mean_squared_error(y, oof))
     

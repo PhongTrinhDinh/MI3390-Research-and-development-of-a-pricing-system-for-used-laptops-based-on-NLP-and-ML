@@ -13,6 +13,7 @@ from src.ml.config import (
     TrainingConfig,
 )
 from src.ml.trainer import run_training_pipeline
+from src.ml.artifacts import load_model_artifacts
 
 
 def _make_gold_df(n: int = 50) -> pd.DataFrame:
@@ -52,6 +53,8 @@ def test_run_training_pipeline_end_to_end(tmp_path):
     assert (model_dir / "latest" / "catboost_model.cbm").exists()
     assert (model_dir / "latest" / "metadata.json").exists()
     assert "test_metrics" in report
+    _, meta = load_model_artifacts(str(model_dir / "latest"))
+    assert set(meta["schema"]["numeric_defaults"].keys()) == set(NUMERIC_COLS)
 
 
 def test_run_training_pipeline_uses_cv_best_iteration_not_test(tmp_path):

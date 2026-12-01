@@ -92,3 +92,24 @@ def test_tuner_allow_writing_files_false():
     with mock.patch("src.ml.tuner.CatBoostRegressor", RecordingCatBoost):
         tune_catboost_bayesian(X, y, cfg)
     assert captured_kwargs.get("allow_writing_files") is False
+    assert captured_kwargs.get("use_best_model") is True
+
+
+def test_tuner_converts_zero_based_best_iteration_to_positive_tree_count():
+    X, y = _make_synthetic_features(20)
+    cfg = TrainingConfig(n_trials=1, n_splits=2, early_stopping_rounds=5, random_state=42)
+    cfg.search_space.iterations = (10, 20)
+
+    class ZeroIterCatBoost:
+        def __init__(self, **params):
+            self.best_iteration_ = 0
+
+        def fit(self, X, y, cat_features=None, eval_set=None, early_stopping_rounds=None, verbose=False):
+            return self
+
+        def predict(self, X):
+            return np.zeros(len(X))
+
+    with mock.patch("src.ml.tuner.CatBoostRegressor", ZeroIterCatBoost):
+        res = tune_catboost_bayesian(X, y, cfg)
+    assert res.best_iteration == 1
