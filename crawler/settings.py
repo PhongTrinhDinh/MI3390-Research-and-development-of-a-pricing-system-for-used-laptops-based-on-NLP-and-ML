@@ -1,7 +1,8 @@
 import os
 
 MONGO_URI = os.getenv("MONGO_URI")
-MONGO_DATABASE = os.getenv("MONGO_DATABASE", "scrapy_db")
+MONGO_DATABASE = os.getenv("MONGO_DATABASE") or os.getenv("MONGO_DB") or "scrapy_db"
+MONGO_COLL_RAW = os.getenv("MONGO_COLL_RAW") or "Laptop_Crawler"
 
 BOT_NAME = "Crawler"
 
@@ -10,7 +11,7 @@ NEWSPIDER_MODULE = "spiders"
 
 ROBOTSTXT_OBEY = False
 
-COOKIES_ENABLE = False
+COOKIES_ENABLED = False
 
 CONCURRENT_REQUESTS = 8
 CONCURRENT_REQUESTS_PER_DOMAIN = 4

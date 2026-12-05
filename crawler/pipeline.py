@@ -4,15 +4,17 @@ from itemadapter import ItemAdapter
 class MongoPipeline:
     collection_name = "Laptop_Crawler"
     
-    def __init__(self, mongo_uri, mongo_db):
+    def __init__(self, mongo_uri, mongo_db, collection_name="Laptop_Crawler"):
         self.mongo_uri = mongo_uri
         self.mongo_db = mongo_db
+        self.collection_name = collection_name
         
     @classmethod
     def from_crawler(cls, crawler):
         return cls(
             mongo_uri=crawler.settings.get("MONGO_URI"),
-            mongo_db=crawler.settings.get("MONGO_DATABASE", "scrapy_db")
+            mongo_db=crawler.settings.get("MONGO_DATABASE", "scrapy_db"),
+            collection_name=crawler.settings.get("MONGO_COLL_RAW", cls.collection_name),
         )
         
     def open_spider(self, spider=None):
@@ -41,4 +43,4 @@ class MongoPipeline:
             upsert=True
         )
         return item
-
+
