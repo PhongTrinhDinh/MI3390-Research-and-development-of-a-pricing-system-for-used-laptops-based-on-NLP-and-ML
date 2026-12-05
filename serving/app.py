@@ -1,0 +1,89 @@
+from __future__ import annotations
+
+import asyncio
+import os
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, Request
+
+from src.ml.predictor import LaptopPricePredictor
+from src.utils.logger import get_logger
+from serving.schemas import (
+    TAXONOMY_VERSION,
+    HealthResponse,
+    MetadataResponse,
+    PredictionRequest,
+    PredictionResponse,
+)
+
+logger = get_logger("serving.app")
+
+
+def _resolve_model_dir() -> Path:
+    explicit = os.getenv("SERVING_MODEL_DIR")
+    if explicit:
+        return Path(explicit)
+    return Path(os.getenv("MODEL_PRICING_DIR", "./models/pricing")) / "latest"
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    model_dir = _resolve_model_dir()
+    if (model_dir / "catboost_model.cbm").exists():
+        app.state.predictor = LaptopPricePredictor(str(model_dir))
+        logger.info("Loaded LaptopPricePredictor from %s", model_dir)
+    else:
+        app.state.predictor = None
+        logger.warning("Model artifact not found at %s; serving in degraded mode.", model_dir)
+    yield
+    app.state.predictor = None
+
+
+app = FastAPI(
+    title="Laptop Price Prediction API",
+    version="1.0.0",
+    description="Serving layer for used-laptop price prediction using CatBoost and Gold-level features.",
+    lifespan=lifespan,
+)
+
+
+def _get_predictor(request: Request) -> LaptopPricePredictor:
+    predictor = getattr(request.app.state, "predictor", None)
+    if predictor is None:
+        raise HTTPException(status_code=503, detail="Pricing model is not loaded.")
+    return predictor
+
+
+@app.get("/health", response_model=HealthResponse, tags=["System"])
+async def health(request: Request) -> HealthResponse:
+    """Check service and model readiness."""
+    loaded = getattr(request.app.state, "predictor", None) is not None
+    return HealthResponse(status="ok" if loaded else "degraded", model_loaded=loaded)
+
+
+@app.post("/api/v1/predictions", response_model=PredictionResponse, tags=["Predictions"])
+async def predict_price(payload: PredictionRequest, request: Request) -> PredictionResponse:
+    """Predict laptop price and fair price range from structured taxonomy specs."""
+    predictor = _get_predictor(request)
+    gold_features = payload.to_gold_features()
+    result = await asyncio.to_thread(predictor.predict_one, gold_features)
+    return PredictionResponse(
+        predicted_price_vnd=result["predicted_price_vnd"],
+        fair_price_min_vnd=result["fair_price_min_vnd"],
+        fair_price_max_vnd=result["fair_price_max_vnd"],
+    )
+
+
+@app.get("/api/v1/metadata", response_model=MetadataResponse, tags=["Metadata"])
+async def get_metadata(request: Request) -> MetadataResponse:
+    """Return metadata of the active pricing model and taxonomy version."""
+    predictor = _get_predictor(request)
+    meta = predictor.metadata
+    return MetadataResponse(
+        taxonomy_version=TAXONOMY_VERSION,
+        schema_info=meta.get("schema", {}),
+        params=meta.get("params", {}),
+        best_iteration=meta.get("best_iteration"),
+        test_metrics=meta.get("test_metrics", {}),
+    )

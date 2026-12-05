@@ -38,13 +38,12 @@ def test_run_etl_pipeline_success():
 
     mock_df_gold = MagicMock(name="DfGold")
     mock_df_gold.count.return_value = 920
-    mock_model = MagicMock(name="PipelineModel")
 
     with (
         patch("src.data_pipeline.main_etl.create_orchestrator_spark_session", return_value=mock_spark) as p_create_spark,
         patch("src.data_pipeline.main_etl.ingest_bronze_layer", return_value=mock_df_bronze) as p_bronze,
         patch("src.data_pipeline.main_etl.process_silver_layer", return_value=mock_df_silver) as p_silver,
-        patch("src.data_pipeline.main_etl.process_gold_layer", return_value=(mock_df_gold, mock_model)) as p_gold,
+        patch("src.data_pipeline.main_etl.process_gold_layer", return_value=mock_df_gold) as p_gold,
         patch("src.data_pipeline.main_etl.logger") as mock_logger,
     ):
         metrics = run_etl_pipeline()
@@ -80,7 +79,7 @@ def test_run_etl_pipeline_with_external_spark():
         patch("src.data_pipeline.main_etl.create_orchestrator_spark_session") as p_create_spark,
         patch("src.data_pipeline.main_etl.ingest_bronze_layer", return_value=mock_df_bronze),
         patch("src.data_pipeline.main_etl.process_silver_layer", return_value=mock_df_silver),
-        patch("src.data_pipeline.main_etl.process_gold_layer", return_value=(mock_df_gold, MagicMock())),
+        patch("src.data_pipeline.main_etl.process_gold_layer", return_value=mock_df_gold),
     ):
         metrics = run_etl_pipeline(spark=external_spark)
 

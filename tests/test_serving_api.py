@@ -1,0 +1,137 @@
+import numpy as np
+import pandas as pd
+import pytest
+from catboost import CatBoostRegressor
+from fastapi.testclient import TestClient
+
+from serving.app import app
+from serving.schemas import PredictionRequest
+from src.ml.artifacts import save_model_artifacts
+from src.ml.config import BINARY_COLS, CATEGORICAL_COLS, FEATURE_COLS, NUMERIC_COLS
+
+
+@pytest.fixture()
+def model_dir(tmp_path, monkeypatch):
+    rng = np.random.default_rng(7)
+    rows = []
+    for _ in range(20):
+        row = {c: float(rng.integers(0, 2)) for c in BINARY_COLS}
+        row.update({c: float(rng.uniform(4, 32)) for c in NUMERIC_COLS})
+        row.update({c: rng.choice(["Apple", "Dell", "Lenovo"]) for c in CATEGORICAL_COLS})
+        rows.append(row)
+    X = pd.DataFrame(rows)[list(FEATURE_COLS)]
+    y = np.log1p(10_000_000 + X["ram_gb_imputed"] * 500_000)
+
+    model = CatBoostRegressor(iterations=10, depth=3, verbose=False, allow_writing_files=False)
+    model.fit(X, y, cat_features=list(CATEGORICAL_COLS))
+    meta = {
+        "schema": {
+            "feature_cols": list(FEATURE_COLS),
+            "categorical_cols": list(CATEGORICAL_COLS),
+            "numeric_cols": list(NUMERIC_COLS),
+            "binary_cols": list(BINARY_COLS),
+            "numeric_defaults": {c: 0.0 for c in NUMERIC_COLS},
+        },
+        "params": {"depth": 3},
+        "best_iteration": 10,
+        "test_metrics": {"rel_error_p80": 0.15, "r2_log": 0.85},
+    }
+    save_model_artifacts(model, str(tmp_path), meta, list(FEATURE_COLS))
+    monkeypatch.setenv("SERVING_MODEL_DIR", str(tmp_path))
+    return tmp_path
+
+
+def test_health_ok(model_dir):
+    with TestClient(app) as client:
+        resp = client.get("/health")
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "ok", "model_loaded": True}
+
+
+def test_metadata_returns_model_info(model_dir):
+    with TestClient(app) as client:
+        resp = client.get("/api/v1/metadata")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["best_iteration"] == 10
+    assert body["test_metrics"]["rel_error_p80"] == 0.15
+    assert "feature_cols" in body["schema_info"]
+    assert "taxonomy_version" in body
+
+
+def test_predict_one_valid_taxonomy_input(model_dir):
+    payload = {
+        "brand": "Apple",
+        "series": "MacBook Pro",
+        "cpu_tier": "Apple M3 Pro",
+        "gpu_chip": "Apple Silicon GPU",
+        "ram_gb": 16,
+        "ssd_gb": 512,
+        "resolution": "3K",
+        "has_warranty": True,
+    }
+    with TestClient(app) as client:
+        resp = client.post("/api/v1/predictions", json=payload)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert set(body.keys()) == {"predicted_price_vnd", "fair_price_min_vnd", "fair_price_max_vnd"}
+    assert body["fair_price_min_vnd"] <= body["predicted_price_vnd"] <= body["fair_price_max_vnd"]
+
+    gold = PredictionRequest(**payload).to_gold_features()
+    assert set(gold.keys()) == set(FEATURE_COLS)
+    assert gold["cpu_vendor"] == "apple"
+    assert gold["cpu_family"] == "apple-m"
+    assert gold["cpu_gen_imputed"] == 3.0
+    assert gold["gpu_type"] == "integrated"
+
+
+def test_predict_rejects_invalid_taxonomy_or_mismatched_series(model_dir):
+    with TestClient(app) as client:
+        bad_brand = client.post(
+            "/api/v1/predictions",
+            json={
+                "brand": "UnknownBrand",
+                "series": "ThinkPad",
+                "cpu_tier": "Core i5",
+                "gpu_chip": "Intel Iris Xe Graphics",
+                "ram_gb": 16,
+                "ssd_gb": 512,
+                "resolution": "FHD",
+            },
+        )
+        assert bad_brand.status_code == 422
+
+        mismatched = client.post(
+            "/api/v1/predictions",
+            json={
+                "brand": "Apple",
+                "series": "ThinkPad",
+                "cpu_tier": "Apple M3",
+                "gpu_chip": "Apple Silicon GPU",
+                "ram_gb": 16,
+                "ssd_gb": 512,
+                "resolution": "FHD",
+            },
+        )
+        assert mismatched.status_code == 422
+
+
+def test_predict_allows_brand_without_series_like_masstel(model_dir):
+    payload = {
+        "brand": "Masstel",
+        "cpu_tier": "Core i3",
+        "gpu_chip": "Intel Graphics",
+        "ram_gb": 8,
+        "ssd_gb": 256,
+        "resolution": "FHD",
+    }
+    with TestClient(app) as client:
+        resp = client.post("/api/v1/predictions", json=payload)
+    assert resp.status_code == 200
+
+    gold = PredictionRequest(**payload).to_gold_features()
+    assert gold["canonical_brand"] == "Masstel"
+    assert gold["canonical_series"] == "unknown"
+    assert gold["device_category"] == "unknown"
+    assert gold["cpu_family"] == "core-i3"
+    assert gold["gpu_family"] == "intel_uhd"

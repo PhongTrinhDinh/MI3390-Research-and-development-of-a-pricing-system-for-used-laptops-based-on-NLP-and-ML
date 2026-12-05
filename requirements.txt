@@ -1,0 +1,24 @@
+# Core & ETL
+pyspark==4.2.1
+python-dotenv
+numpy
+pandas
+pyarrow
+
+# Crawler
+scrapy
+pymongo
+itemadapter
+
+# ML
+catboost
+optuna
+scikit-learn
+
+# Serving
+fastapi
+uvicorn[standard]
+httpx
+
+# Testing
+pytest

@@ -3,7 +3,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from src.data_pipeline import silver_patterns
-from src.data_pipeline.silver_layer import process_silver_layer
+from src.data_pipeline.silver_layer import process_silver_layer, _deduplicate_by_latest
 
 
 def to_python_re(pattern: str) -> re.Pattern:
@@ -341,6 +341,51 @@ def test_cpu_gen_inference_rules():
     assert infer_intel_gen("i5-8250u") == 8
     assert infer_intel_gen("i3-7100u") == 7
     assert infer_intel_gen("i9-13900hx") == 13
+
+
+def test_deduplicate_by_latest_uses_window_when_timestamp_present():
+    """Kiểm tra _deduplicate_by_latest dùng Window sắp xếp giảm dần theo crawled_at và _ingested_at."""
+    from pyspark import SparkContext
+    sc = MagicMock()
+    SparkContext._active_spark_context = sc
+
+    mock_df = MagicMock(name="DataFrame")
+    mock_df.columns = ["list_id", "crawled_at", "_ingested_at", "price"]
+    mock_df.withColumn.return_value = mock_df
+    mock_df.filter.return_value = mock_df
+    mock_df.drop.return_value = mock_df
+
+    with (
+        patch("src.data_pipeline.silver_layer.Window") as mock_window,
+        patch("src.data_pipeline.silver_layer.row_number") as mock_rn,
+        patch("src.data_pipeline.silver_layer.desc_nulls_last") as mock_desc,
+        patch("src.data_pipeline.silver_layer.col") as mock_col,
+    ):
+        mock_col.side_effect = lambda name: MagicMock(name=f"col({name})")
+        res = _deduplicate_by_latest(mock_df)
+
+    mock_window.partitionBy.assert_called_once()
+    assert mock_desc.call_count == 2
+    mock_rn.return_value.over.assert_called_once()
+    mock_df.withColumn.assert_called_once()
+    mock_df.drop.assert_called_once_with("_rn")
+    assert res == mock_df
+
+
+def test_apple_m5_and_intel_core_m_exclusion():
+    """Kiểm tra mở rộng Apple M5+ nhưng không bắt nhầm Intel Core m5-6y54 hay SSD M.2."""
+    apple_re = to_python_re(silver_patterns.APPLE_M_PATTERN)
+    gpu_int_re = to_python_re(silver_patterns.GPU_INTEGRATED_PATTERN)
+
+    assert apple_re.search("macbook pro m5 16gb") is not None
+    assert apple_re.search("macbook pro m5 pro 24gb") is not None
+    assert apple_re.search("macbook pro m5 max 64gb") is not None
+    assert apple_re.search("macbook air m2 256gb") is not None
+    assert apple_re.search("intel core m5-6y54 8gb") is None
+    assert apple_re.search("ssd m2 nvme 512gb") is None
+    assert apple_re.search("dell core i5 gắn ssd m2 256gb") is None
+    assert apple_re.search("khe m2 trống") is None
+    assert gpu_int_re.search("apple m5 gpu 10 core") is not None
 
 
 def test_ram_whitelist_validation():

@@ -16,17 +16,14 @@ def mock_spark_environment():
 
 
 def test_process_gold_layer_success(mock_spark_environment, tmp_path, monkeypatch):
-    """Kiểm tra toàn bộ luồng pipeline Gold Layer: lọc outlier giá, feature engineering, lưu Parquet, lưu Model, đóng Spark."""
+    """Kiểm tra toàn bộ luồng pipeline Gold Layer: lọc outlier giá, imputer, lưu Parquet, đóng Spark."""
     monkeypatch.setenv("DATALAKE_GOLD_DIR", str(tmp_path / "gold_layer"))
-    monkeypatch.setenv("MODEL_TRANSFORMER_DIR", str(tmp_path / "models"))
 
     mock_spark = MagicMock(name="SparkSession")
-    mock_reader = MagicMock(name="DataFrameReader")
     mock_df_silver = MagicMock(name="DataFrameSilver")
     mock_df_transformed = MagicMock(name="DataFrameTransformed")
     mock_writer = MagicMock(name="DataFrameWriter")
-    mock_pipeline_model = MagicMock(name="PipelineModel")
-    mock_model_writer = MagicMock(name="ModelWriter")
+    mock_imputer_model = MagicMock(name="ImputerModel")
 
     # Spark read chain
     mock_spark.read.parquet.return_value = mock_df_silver
@@ -44,38 +41,18 @@ def test_process_gold_layer_success(mock_spark_environment, tmp_path, monkeypatc
     mock_writer.option.return_value = mock_writer
     mock_writer.mode.return_value = mock_writer
 
-    # Pipeline Model writer chain
-    mock_pipeline_model.transform.return_value = mock_df_transformed
-    mock_pipeline_model.write.return_value = mock_model_writer
-    mock_model_writer.overwrite.return_value = mock_model_writer
+    mock_imputer_model.transform.return_value = mock_df_transformed
 
     with (
         patch("src.data_pipeline.gold_layer.get_spark_session", return_value=mock_spark) as mock_get_spark,
-        patch("src.data_pipeline.gold_layer.Pipeline") as mock_pipeline_cls,
         patch("src.data_pipeline.gold_layer.Imputer") as mock_imputer_cls,
-        patch("src.data_pipeline.gold_layer.StringIndexer") as mock_indexer_cls,
-        patch("src.data_pipeline.gold_layer.OneHotEncoder") as mock_encoder_cls,
-        patch("src.data_pipeline.gold_layer.VectorAssembler") as mock_assembler_cls,
     ):
-
         mock_imputer_inst = MagicMock(name="ImputerInstance")
         mock_imputer_cls.return_value = mock_imputer_inst
         mock_imputer_inst.setStrategy.return_value = mock_imputer_inst
+        mock_imputer_inst.fit.return_value = mock_imputer_model
 
-        mock_indexer_inst = MagicMock(name="IndexerInstance")
-        mock_indexer_cls.return_value = mock_indexer_inst
-
-        mock_encoder_inst = MagicMock(name="EncoderInstance")
-        mock_encoder_cls.return_value = mock_encoder_inst
-
-        mock_assembler_inst = MagicMock(name="AssemblerInstance")
-        mock_assembler_cls.return_value = mock_assembler_inst
-
-        mock_pipeline_inst = MagicMock(name="PipelineInstance")
-        mock_pipeline_cls.return_value = mock_pipeline_inst
-        mock_pipeline_inst.fit.return_value = mock_pipeline_model
-
-        df_out, model_out = process_gold_layer()
+        df_out = process_gold_layer()
 
         # 1. Kiểm tra khởi tạo SparkSession
         mock_get_spark.assert_called_once_with("GoldLayer_FeatureEngineering")
@@ -89,30 +66,17 @@ def test_process_gold_layer_success(mock_spark_environment, tmp_path, monkeypatc
         # 4. Kiểm tra loại bỏ cột _src
         mock_df_transformed.drop.assert_called_once_with("brand_name_src", "product_line_src")
 
-        # 5. Kiểm tra khởi tạo các transformers
+        # 5. Kiểm tra Imputer median fit/transform
         mock_imputer_cls.assert_called_once()
         mock_imputer_inst.setStrategy.assert_called_once_with("median")
+        mock_imputer_inst.fit.assert_called_once()
+        mock_imputer_model.transform.assert_called_once()
 
-        mock_indexer_cls.assert_called_once()
-        assert mock_indexer_cls.call_args[1]["handleInvalid"] == "keep"
-
-        mock_encoder_cls.assert_called_once()
-        assert mock_encoder_cls.call_args[1]["handleInvalid"] == "keep"
-
-        mock_assembler_cls.assert_called_once()
-        assert mock_assembler_cls.call_args[1]["handleInvalid"] == "keep"
-
-        # 6. Kiểm tra fit pipeline và transform
-        mock_pipeline_cls.assert_called_once()
-        mock_pipeline_inst.fit.assert_called_once()
-        mock_pipeline_model.transform.assert_called_once()
-
-        # 7. Kiểm tra select đúng tên cột: Dual-Format (post_id, target_price, log_price, features + Tabular Clean features)
+        # 6. Kiểm tra select đúng tên cột Tabular Clean features (không còn cột features vector)
         expected_cols = [
             "post_id",
             "target_price",
             "log_price",
-            "features",
             # binary_cols
             "has_warranty",
             "has_bundle",
@@ -141,19 +105,15 @@ def test_process_gold_layer_success(mock_spark_environment, tmp_path, monkeypatc
             "region_group",
         ]
         mock_df_transformed.select.assert_called_once_with(*expected_cols)
+        assert df_out == mock_df_transformed
 
-        # 8. Kiểm tra lưu dữ liệu Gold Parquet với snappy compression
+        # 7. Kiểm tra lưu dữ liệu Gold Parquet với snappy compression
         mock_df_transformed.write.format.assert_called_once_with("parquet")
         mock_writer.option.assert_called_once_with("compression", "snappy")
         mock_writer.mode.assert_called_once_with("overwrite")
         mock_writer.save.assert_called_once()
 
-        # 9. Kiểm tra lưu PipelineModel artifact
-        mock_pipeline_model.write.assert_called_once()
-        mock_model_writer.overwrite.assert_called_once()
-        mock_model_writer.save.assert_called_once()
-
-        # 10. Đảm bảo dọn dẹp đóng SparkSession
+        # 8. Đảm bảo dọn dẹp đóng SparkSession
         mock_spark.stop.assert_called_once()
 
 

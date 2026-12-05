@@ -128,7 +128,7 @@ def test_ingest_bronze_layer_success(mock_env, mock_spark_pipeline, mock_spark_f
 
     # 4. Kiểm tra ghi Parquet
     mock_df_transformed.write.format.assert_called_once_with("parquet")
-    mock_writer.mode.assert_called_once_with("append")
+    mock_writer.mode.assert_called_once_with("overwrite")
     mock_writer.partitionBy.assert_called_once_with("_ingested_date")
     mock_writer.save.assert_called_once_with(mock_env["DATALAKE_BRONZE_DIR"])
 
@@ -255,6 +255,26 @@ def test_ingest_bronze_layer_custom_env_paths(monkeypatch, mock_spark_pipeline, 
     mock_mongo_cls.assert_called_once_with("mongodb://test-host:27017", serverSelectionTimeoutMS=10000)
     mock_writer.save.assert_called_once_with("s3a://my-lake-bucket/bronze/laptops")
     mock_spark.stop.assert_called_once()
+
+
+def test_ingest_bronze_layer_default_mongo_matches_crawler(monkeypatch, mock_spark_pipeline, mock_spark_functions):
+    """Kiểm tra mặc định MONGO_DB và MONGO_COLL_RAW khớp với Crawler (scrapy_db.Laptop_Crawler)."""
+    for var in ("MONGO_URI", "MONGO_DB", "MONGO_DATABASE", "MONGO_COLL_RAW"):
+        monkeypatch.delenv(var, raising=False)
+
+    mock_spark = mock_spark_pipeline["spark"]
+    mock_client = MagicMock()
+    mock_client.__enter__.return_value = mock_client
+    mock_coll = mock_client["scrapy_db"]["Laptop_Crawler"]
+    mock_coll.find.return_value = [{"list_id": 1}]
+
+    with (
+        patch("src.data_pipeline.bronze_layer.create_spark_session", return_value=mock_spark),
+        patch("src.data_pipeline.bronze_layer.MongoClient", return_value=mock_client),
+    ):
+        ingest_bronze_layer()
+
+    mock_coll.find.assert_called_once_with({})
 
 
 def test_sanitize_documents_mixed_numeric_and_types():
