@@ -2,13 +2,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from enum import IntEnum, StrEnum
 from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-
-from src.ml.feature_mapping import map_cpu_specs, map_gpu_specs
 
 _DEFAULT_DICT_PATH = Path(__file__).resolve().parent.parent / "docs" / "taxonomy_dictionary.json"
 
@@ -30,8 +29,13 @@ def _make_int_enum(name: str, values: list[int]) -> type[IntEnum]:
     return IntEnum(name, {f"V_{v}": v for v in values})
 
 
+_NON_LAPTOP_CATEGORIES = frozenset({"Monitor", "Mini PC", "Workstation PC", "All-in-One"})
+_LAPTOP_SERIES = [
+    s for s in _TAXONOMY["series"] if s.get("category") not in _NON_LAPTOP_CATEGORIES
+]
+
 BrandEnum = _make_str_enum("BrandEnum", [b["canonical_name"] for b in _TAXONOMY["brands"]])
-SeriesEnum = _make_str_enum("SeriesEnum", [s["canonical_name"] for s in _TAXONOMY["series"]])
+SeriesEnum = _make_str_enum("SeriesEnum", [s["canonical_name"] for s in _LAPTOP_SERIES])
 CpuTierEnum = _make_str_enum("CpuTierEnum", [t["canonical_name"] for t in _TAXONOMY["cpu"]["tiers"]])
 ResolutionEnum = _make_str_enum("ResolutionEnum", [r["canonical_name"] for r in _TAXONOMY["resolution"]["standards"]])
 
@@ -44,12 +48,68 @@ StorageCapacityEnum = _make_int_enum("StorageCapacityEnum", _TAXONOMY["storage"]
 
 _SERIES_META: dict[str, dict[str, str]] = {
     s["canonical_name"]: {"brand": s["brand"], "category": s["category"]}
-    for s in _TAXONOMY["series"]
+    for s in _LAPTOP_SERIES
 }
 _CPU_TIER_BRAND: dict[str, str] = {
     t["canonical_name"]: t["brand"] for t in _TAXONOMY["cpu"]["tiers"]
 }
 _DEDICATED_GPU_SET = frozenset(_DEDICATED_GPUS)
+_KNOWN_GPU_TIERS = frozenset({
+    "1050", "1650", "1660", "2060", "2070",
+    "3050", "3060", "3070", "3080",
+    "4050", "4060", "4070", "4080",
+    "520", "530", "620", "630",
+})
+
+
+def _map_cpu_specs(cpu_tier: str, cpu_gen: int | None, vendor_hint: str | None) -> tuple[str, str, float]:
+    low = cpu_tier.lower()
+    vendor = (vendor_hint or "unknown").lower()
+    if "ultra" in low:
+        vendor, family, default_gen = "intel", "core-ultra", 14
+    elif re.match(r"^core\s*i([3579])$", low):
+        vendor, family, default_gen = "intel", f"core-i{low[-1]}", 12
+    elif "ryzen" in low:
+        m_ryzen = re.search(r"([3579])", low)
+        vendor = "amd"
+        family = f"ryzen-{m_ryzen.group(1)}" if m_ryzen else "unknown"
+        default_gen = 7 if "ai" in low else 5
+    elif re.match(r"^apple\s*m([1-9])", low):
+        vendor, family = "apple", "apple-m"
+        default_gen = int(re.search(r"m([1-9])", low).group(1))
+    else:
+        family = "unknown"
+        default_gen = 14 if re.match(r"^core\s*[357]$", low) else 1
+    return vendor, family, float(cpu_gen if cpu_gen is not None else default_gen)
+
+
+def _map_gpu_specs(gpu_chip: str) -> tuple[str, str, str]:
+    low = gpu_chip.lower()
+    gpu_type = "discrete" if gpu_chip in _DEDICATED_GPU_SET else "integrated"
+    if "rtx a" in low or "quadro" in low:
+        family = "quadro_workstation"
+    elif "rtx" in low:
+        family = "rtx"
+    elif "gtx" in low:
+        family = "gtx"
+    elif re.search(r"\bmx\s*\d+", low):
+        family = "mx"
+    elif "iris xe" in low:
+        family = "iris_xe"
+    elif "uhd" in low or "intel graphics" in low:
+        family = "intel_uhd"
+    elif "intel hd" in low:
+        family = "intel_hd"
+    elif "radeon" in low:
+        family = "radeon"
+    elif "apple" in low:
+        family = "apple_integrated"
+    else:
+        family = "unknown"
+
+    m = re.search(r"(\d{3,4})", gpu_chip)
+    tier = m.group(1) if (m and m.group(1) in _KNOWN_GPU_TIERS) else ("other" if m else "unknown")
+    return gpu_type, family, tier
 
 
 class PredictionRequest(BaseModel):
@@ -76,23 +136,36 @@ class PredictionRequest(BaseModel):
     seller_sold_count: int = Field(default=0, ge=0)
 
     @model_validator(mode="after")
-    def _validate_brand_series(self) -> "PredictionRequest":
+    def _validate_hardware_compatibility(self) -> "PredictionRequest":
         if self.series is not None:
             expected_brand = _SERIES_META[self.series.value]["brand"]
             if self.brand.value != expected_brand:
                 raise ValueError(
                     f"Series '{self.series.value}' belongs to brand '{expected_brand}', not '{self.brand.value}'."
                 )
+
+        cpu_brand = _CPU_TIER_BRAND.get(self.cpu_tier.value)
+        is_apple = self.brand.value == "Apple"
+        if is_apple:
+            if cpu_brand in {"AMD", "Qualcomm"}:
+                raise ValueError(f"Apple laptops do not use {cpu_brand} CPU '{self.cpu_tier.value}'.")
+            if self.gpu_chip.value in _DEDICATED_GPU_SET:
+                raise ValueError(f"Apple laptops do not use discrete GPU '{self.gpu_chip.value}'.")
+        else:
+            if cpu_brand == "Apple":
+                raise ValueError(f"CPU '{self.cpu_tier.value}' is exclusive to Apple laptops.")
+            if self.gpu_chip.value == "Apple Silicon GPU":
+                raise ValueError("GPU 'Apple Silicon GPU' is exclusive to Apple laptops.")
         return self
 
     def to_gold_features(self) -> dict[str, Any]:
         """Convert structured taxonomy input into the 23 Gold-level features expected by LaptopPricePredictor."""
-        cpu_vendor, cpu_family, cpu_gen_val = map_cpu_specs(
+        cpu_vendor, cpu_family, cpu_gen_val = _map_cpu_specs(
             self.cpu_tier.value,
             self.cpu_gen,
             vendor_hint=_CPU_TIER_BRAND.get(self.cpu_tier.value),
         )
-        gpu_type, gpu_family, gpu_tier = map_gpu_specs(self.gpu_chip.value, _DEDICATED_GPU_SET)
+        gpu_type, gpu_family, gpu_tier = _map_gpu_specs(self.gpu_chip.value)
         series_val = self.series.value if self.series is not None else "unknown"
         device_category = _SERIES_META[series_val]["category"] if self.series is not None else "unknown"
 
@@ -129,9 +202,9 @@ class HealthResponse(BaseModel):
 
 
 class PredictionResponse(BaseModel):
-    predicted_price_vnd: float
-    fair_price_min_vnd: float
-    fair_price_max_vnd: float
+    predicted_price_vnd: int
+    fair_price_min_vnd: int
+    fair_price_max_vnd: int
 
 
 class MetadataResponse(BaseModel):
