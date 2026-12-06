@@ -11,7 +11,7 @@ from src.ml.config import (
     ID_COL,
     FEATURE_COLS,
 )
-from src.ml.dataset import load_gold_dataset, prepare_features, split_dataset
+from src.ml.dataset import load_gold_dataset, prepare_features, split_dataset, impute_numeric_train_test
 
 
 def _make_sample_gold_df(n: int = 30) -> pd.DataFrame:
@@ -104,3 +104,29 @@ def test_prepare_features_handles_categorical_dtype_with_nulls():
     for col in CATEGORICAL_COLS:
         assert not prepared[col].isna().any()
         assert (prepared[col] == "unknown").any()
+
+
+def test_prepare_features_marks_zero_storage_as_nan_and_imputes_without_leakage():
+    df = _make_sample_gold_df(12)
+    df.loc[0, "ssd_gb_imputed"] = 0.0
+    df.loc[0, "hdd_gb_imputed"] = 0.0
+    df.loc[1:5, "ssd_gb_imputed"] = 256.0
+    df.loc[6:, "ssd_gb_imputed"] = 512.0
+
+    prepared = prepare_features(df)
+    assert np.isnan(prepared.loc[0, "ssd_gb_imputed"])
+
+    X_tr, X_te, meds = impute_numeric_train_test(prepared.iloc[:6], prepared.iloc[6:])
+    assert meds["ssd_gb_imputed"] == 256.0
+    assert X_tr.loc[0, "ssd_gb_imputed"] == 256.0
+    assert not X_te["ssd_gb_imputed"].isna().any()
+
+
+def test_split_dataset_deduplicates_exact_reposts():
+    df = _make_sample_gold_df(20)
+    dup = df.iloc[[0, 0]].copy()
+    dup[ID_COL] = ["dup_a", "dup_b"]
+    df_with_dups = pd.concat([df, dup], ignore_index=True)
+
+    X_tr, X_te, *_ = split_dataset(df_with_dups, test_size=0.2, random_state=42, deduplicate=True)
+    assert len(X_tr) + len(X_te) == 20

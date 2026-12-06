@@ -55,6 +55,9 @@ def test_run_training_pipeline_end_to_end(tmp_path):
     assert "test_metrics" in report
     _, meta = load_model_artifacts(str(model_dir / "latest"))
     assert set(meta["schema"]["numeric_defaults"].keys()) == set(NUMERIC_COLS)
+    assert "calibration" in meta
+    assert 0.9 <= meta["calibration"]["smearing_factor"] <= 1.25
+    assert meta["calibration"]["residual_log_q10"] <= meta["calibration"]["residual_log_q90"]
 
 
 def test_run_training_pipeline_uses_cv_best_iteration_not_test(tmp_path):

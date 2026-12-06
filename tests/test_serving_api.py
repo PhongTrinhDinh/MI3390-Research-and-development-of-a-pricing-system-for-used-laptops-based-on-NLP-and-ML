@@ -76,6 +76,9 @@ def test_predict_one_valid_taxonomy_input(model_dir):
     body = resp.json()
     assert set(body.keys()) == {"predicted_price_vnd", "fair_price_min_vnd", "fair_price_max_vnd"}
     assert body["fair_price_min_vnd"] <= body["predicted_price_vnd"] <= body["fair_price_max_vnd"]
+    for k in ("predicted_price_vnd", "fair_price_min_vnd", "fair_price_max_vnd"):
+        assert isinstance(body[k], int)
+        assert body[k] % 1000 == 0
 
     gold = PredictionRequest(**payload).to_gold_features()
     assert set(gold.keys()) == set(FEATURE_COLS)
@@ -135,3 +138,81 @@ def test_predict_allows_brand_without_series_like_masstel(model_dir):
     assert gold["device_category"] == "unknown"
     assert gold["cpu_family"] == "core-i3"
     assert gold["gpu_family"] == "intel_uhd"
+
+
+def test_predict_rejects_non_laptop_series_and_incompatible_hardware(model_dir):
+    with TestClient(app) as client:
+        monitor_req = client.post(
+            "/api/v1/predictions",
+            json={
+                "brand": "Apple",
+                "series": "Studio Display",
+                "cpu_tier": "Apple M3",
+                "gpu_chip": "Apple Silicon GPU",
+                "ram_gb": 16,
+                "ssd_gb": 512,
+                "resolution": "5K",
+            },
+        )
+        assert monitor_req.status_code == 422
+
+        apple_cpu_on_dell = client.post(
+            "/api/v1/predictions",
+            json={
+                "brand": "Dell",
+                "series": "Inspiron",
+                "cpu_tier": "Apple M3",
+                "gpu_chip": "Intel Iris Xe Graphics",
+                "ram_gb": 16,
+                "ssd_gb": 512,
+                "resolution": "FHD",
+            },
+        )
+        assert apple_cpu_on_dell.status_code == 422
+
+        rtx_on_apple = client.post(
+            "/api/v1/predictions",
+            json={
+                "brand": "Apple",
+                "series": "MacBook Pro",
+                "cpu_tier": "Core i7",
+                "gpu_chip": "NVIDIA GeForce RTX 4060",
+                "ram_gb": 16,
+                "ssd_gb": 512,
+                "resolution": "3K",
+            },
+        )
+        assert rtx_on_apple.status_code == 422
+
+
+def test_degraded_mode_returns_503_when_model_missing_or_corrupt(tmp_path, monkeypatch):
+    # Case 1: missing model directory
+    monkeypatch.setenv("SERVING_MODEL_DIR", str(tmp_path / "missing"))
+    with TestClient(app) as client:
+        h = client.get("/health")
+        assert h.status_code == 503
+        assert h.json() == {"status": "degraded", "model_loaded": False}
+
+        p = client.post(
+            "/api/v1/predictions",
+            json={
+                "brand": "Dell",
+                "series": "Inspiron",
+                "cpu_tier": "Core i5",
+                "gpu_chip": "Intel Iris Xe Graphics",
+                "ram_gb": 16,
+                "ssd_gb": 512,
+                "resolution": "FHD",
+            },
+        )
+        assert p.status_code == 503
+
+    # Case 2: .cbm exists but metadata.json missing -> should not crash startup
+    corrupt_dir = tmp_path / "corrupt"
+    corrupt_dir.mkdir()
+    (corrupt_dir / "catboost_model.cbm").write_bytes(b"corrupt")
+    monkeypatch.setenv("SERVING_MODEL_DIR", str(corrupt_dir))
+    with TestClient(app) as client:
+        h2 = client.get("/health")
+        assert h2.status_code == 503
+        assert h2.json()["model_loaded"] is False

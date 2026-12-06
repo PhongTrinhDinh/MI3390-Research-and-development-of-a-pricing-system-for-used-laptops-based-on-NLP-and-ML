@@ -47,3 +47,12 @@ def test_evaluate_prediction_without_y_raw_returns_log_only():
     assert "mae_log" in metrics
     assert "rmse_vnd" not in metrics
     assert "mae_vnd" not in metrics
+
+
+def test_evaluate_prediction_uses_y_raw_directly_and_smearing():
+    y_raw = np.array([10_000_000.0, 20_000_000.0])
+    y_log = np.log1p(y_raw)
+    m_plain = evaluate_prediction(y_log, y_log, y_raw=y_raw, smearing_factor=1.0)
+    m_smear = evaluate_prediction(y_log, y_log, y_raw=y_raw, smearing_factor=1.1)
+    assert m_plain["mae_vnd"] == 0.0
+    assert m_smear["mae_vnd"] > 0.0

@@ -106,3 +106,34 @@ def test_predictor_uses_schema_numeric_defaults_and_handles_nan_categorical(tmp_
     assert aligned["ram_gb_imputed"].iloc[0] == 32.0
     assert aligned["screen_size_inch_imputed"].iloc[0] == 16.0
     assert aligned["has_warranty"].iloc[0] == 0.0
+
+
+def test_predictor_uses_asymmetric_calibration_bounds_when_present(tmp_path):
+    X, y = _make_training_df(20)
+    cols = list(X.columns)
+    model = CatBoostRegressor(iterations=10, depth=3, verbose=False, allow_writing_files=False)
+    model.fit(X, y, cat_features=list(CATEGORICAL_COLS))
+    meta = {
+        "schema": {
+            "feature_cols": cols,
+            "categorical_cols": list(CATEGORICAL_COLS),
+            "numeric_cols": list(NUMERIC_COLS),
+            "binary_cols": list(BINARY_COLS),
+            "numeric_defaults": {c: 0.0 for c in NUMERIC_COLS},
+        },
+        "calibration": {
+            "smearing_factor": 1.05,
+            "residual_log_q10": -0.25,
+            "residual_log_q90": 0.30,
+        },
+        "test_metrics": {"rel_error_p80": 0.50},
+    }
+    save_model_artifacts(model, str(tmp_path), meta, cols)
+
+    predictor = LaptopPricePredictor(str(tmp_path))
+    result = predictor.predict_one({"ram_gb_imputed": 16.0})
+    assert result["fair_price_min_vnd"] < result["predicted_price_vnd"] < result["fair_price_max_vnd"]
+    # Asymmetric log quantiles: upper spread > lower spread
+    upper = result["fair_price_max_vnd"] - result["predicted_price_vnd"]
+    lower = result["predicted_price_vnd"] - result["fair_price_min_vnd"]
+    assert upper > lower
