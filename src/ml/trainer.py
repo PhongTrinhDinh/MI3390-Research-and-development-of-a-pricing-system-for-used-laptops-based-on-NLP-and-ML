@@ -1,10 +1,11 @@
 from __future__ import annotations
 import argparse, os
 from typing import Any
+import numpy as np
 import pandas as pd
 from catboost import CatBoostRegressor
 from src.ml.config import TrainingConfig, BINARY_COLS, NUMERIC_COLS, CATEGORICAL_COLS, TARGET_LOG_COL, TARGET_RAW_COL, ID_COL, FEATURE_COLS
-from src.ml.dataset import load_gold_dataset, split_dataset
+from src.ml.dataset import load_gold_dataset, split_dataset, impute_numeric_train_test
 from src.ml.tuner import tune_catboost_bayesian
 from src.ml.metrics import evaluate_prediction
 from src.ml.artifacts import save_model_artifacts
@@ -15,24 +16,33 @@ logger = get_logger("src.ml.trainer")
 def run_training_pipeline(config: TrainingConfig | None = None) -> dict[str, Any]:
     config = config or TrainingConfig.from_env()
     df = load_gold_dataset(config.gold_dir)
-    X_train, X_test, y_train, y_test, y_raw_train, y_raw_test = split_dataset(df, config.test_size, config.random_state)
+    X_train, X_test, y_train, y_test, y_raw_train, y_raw_test = split_dataset(
+        df, config.test_size, config.random_state, deduplicate=config.deduplicate_features
+    )
     tuning = tune_catboost_bayesian(X_train, y_train, config)
+    X_train_imp, X_test_imp, numeric_defaults = impute_numeric_train_test(X_train, X_test)
+
+    if tuning.best_oof_pred is not None:
+        log_residuals = np.asarray(y_train, dtype=float) - np.asarray(tuning.best_oof_pred, dtype=float)
+        smearing_factor = float(np.clip(np.mean(np.exp(np.clip(log_residuals, -5.0, 5.0))), 0.9, 1.25))
+        residual_log_q10 = float(np.quantile(log_residuals, 0.10))
+        residual_log_q90 = float(np.quantile(log_residuals, 0.90))
+    else:
+        smearing_factor, residual_log_q10, residual_log_q90 = 1.0, -0.3, 0.3
+
     params = {**tuning.best_params,
               'iterations': tuning.best_iteration,
               'loss_function': "RMSE",
               'eval_metric': "RMSE",
               'random_seed': config.random_state,
+              'thread_count': config.thread_count,
               'allow_writing_files': False,
               'verbose': False,}
     model = CatBoostRegressor(**params)
-    model.fit(X_train, y_train, cat_features=list(CATEGORICAL_COLS), verbose=False)
-    y_pred_log = model.predict(X_test)
-    test_metrics = evaluate_prediction(y_test, y_pred_log, y_raw_test)
+    model.fit(X_train_imp, y_train, cat_features=list(CATEGORICAL_COLS), verbose=False)
+    y_pred_log = model.predict(X_test_imp)
+    test_metrics = evaluate_prediction(y_test, y_pred_log, y_raw_test, smearing_factor=smearing_factor)
     out_dir = os.path.join(config.model_dir, 'latest')
-    numeric_defaults = {
-        c: 0.0 if pd.isna(v) else float(v)
-        for c, v in X_train[list(NUMERIC_COLS)].median().items()
-    }
     metadata = {
         'schema': {
             'feature_cols': list(FEATURE_COLS),
@@ -40,6 +50,11 @@ def run_training_pipeline(config: TrainingConfig | None = None) -> dict[str, Any
             'numeric_cols': list(NUMERIC_COLS),
             'binary_cols': list(BINARY_COLS),
             'numeric_defaults': numeric_defaults,
+        },
+        'calibration': {
+            'smearing_factor': round(smearing_factor, 6),
+            'residual_log_q10': round(residual_log_q10, 6),
+            'residual_log_q90': round(residual_log_q90, 6),
         },
         'params': tuning.best_params,
         'best_iteration': tuning.best_iteration,

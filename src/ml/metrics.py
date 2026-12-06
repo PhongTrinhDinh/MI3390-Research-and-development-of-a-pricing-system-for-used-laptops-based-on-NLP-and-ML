@@ -8,23 +8,22 @@ from sklearn.metrics import (
     median_absolute_error,
 )
 
-def log_to_vnd(y: np.ndarray) -> np.ndarray:
+def log_to_vnd(y: np.ndarray, smearing_factor: float = 1.0) -> np.ndarray:
     y = np.asarray(y, dtype=float)
     y = np.clip(y, a_min=None, a_max=25)
-    return np.clip(np.expm1(y), a_min=0.0, a_max=None)
+    return np.clip(np.expm1(y) * float(smearing_factor), a_min=0.0, a_max=None)
 
-def evaluate_prediction(y_true, y_pred, y_raw=None) -> dict[str, float]:
+def evaluate_prediction(y_true, y_pred, y_raw=None, smearing_factor: float = 1.0) -> dict[str, float]:
     y_true = np.asarray(y_true, dtype=float)
     y_pred = np.asarray(y_pred, dtype=float)
-    vnd_true = log_to_vnd(y_true)
-    vnd_pred = log_to_vnd(y_pred)
+    vnd_pred = log_to_vnd(y_pred, smearing_factor=smearing_factor)
     m = {
         'r2_log': float(r2_score(y_true, y_pred)),
         'rmse_log': float(root_mean_squared_error(y_true, y_pred)),
         'mae_log': float(mean_absolute_error(y_true, y_pred))
     }
     if y_raw is not None:
-        y_raw = np.asarray(y_raw, dtype=float)
+        vnd_true = np.asarray(y_raw, dtype=float)
         rel = np.abs(vnd_pred - vnd_true) / np.clip(vnd_true, 1.0, None)
         m.update({
             'rmse_vnd': float(root_mean_squared_error(vnd_true, vnd_pred)),

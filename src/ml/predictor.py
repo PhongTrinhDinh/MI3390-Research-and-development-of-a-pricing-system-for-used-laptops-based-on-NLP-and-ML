@@ -16,6 +16,10 @@ class LaptopPricePredictor:
             str(k): float(v) for k, v in (schema.get("numeric_defaults") or {}).items()
         }
         self.rel_error_p80 = float((self.metadata.get("test_metrics") or {}).get("rel_error_p80", 0.15))
+        calibration = self.metadata.get("calibration") or {}
+        self.smearing_factor = float(calibration.get("smearing_factor", 1.0))
+        self.residual_log_q10 = calibration.get("residual_log_q10")
+        self.residual_log_q90 = calibration.get("residual_log_q90")
 
     def _align(self, df: pd.DataFrame) -> pd.DataFrame:
         df = df.copy()
@@ -30,21 +34,34 @@ class LaptopPricePredictor:
                 df[col] = pd.to_numeric(df[col], errors="coerce").fillna(default_val).astype("float32")
         return df[self.feature_cols]
 
+    def _compute_fair_bounds(self, y_log_arr: np.ndarray, vnd_arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        if self.residual_log_q10 is not None and self.residual_log_q90 is not None:
+            fair_min = log_to_vnd(y_log_arr + float(self.residual_log_q10), smearing_factor=self.smearing_factor)
+            fair_max = log_to_vnd(y_log_arr + float(self.residual_log_q90), smearing_factor=self.smearing_factor)
+            return fair_min, fair_max
+        return vnd_arr * (1 - self.rel_error_p80), vnd_arr * (1 + self.rel_error_p80)
+
     def predict_one(self, features: dict[str, Any]) -> dict[str, Any]:
         df = self._align(pd.DataFrame([features]))
         y_log = float(self.model.predict(df)[0])
-        vnd = float(log_to_vnd(np.array([y_log]))[0])
-        return {"predicted_log_price": y_log, "predicted_price_vnd": vnd,
-                "fair_price_min_vnd": vnd * (1 - self.rel_error_p80),
-                "fair_price_max_vnd": vnd * (1 + self.rel_error_p80)}
+        y_arr = np.array([y_log])
+        vnd_arr = log_to_vnd(y_arr, smearing_factor=self.smearing_factor)
+        fair_min, fair_max = self._compute_fair_bounds(y_arr, vnd_arr)
+        return {
+            "predicted_log_price": y_log,
+            "predicted_price_vnd": float(vnd_arr[0]),
+            "fair_price_min_vnd": float(fair_min[0]),
+            "fair_price_max_vnd": float(fair_max[0]),
+        }
 
     def predict_batch(self, df: pd.DataFrame) -> pd.DataFrame:
         aligned = self._align(df)
-        y_log = self.model.predict(aligned)
-        vnd = log_to_vnd(np.asarray(y_log, dtype=float))
+        y_log = np.asarray(self.model.predict(aligned), dtype=float)
+        vnd = log_to_vnd(y_log, smearing_factor=self.smearing_factor)
+        fair_min, fair_max = self._compute_fair_bounds(y_log, vnd)
         out = df.copy()
         out["predicted_log_price"] = y_log
         out["predicted_price_vnd"] = vnd
-        out["fair_price_min_vnd"] = vnd * (1 - self.rel_error_p80)
-        out["fair_price_max_vnd"] = vnd * (1 + self.rel_error_p80)
+        out["fair_price_min_vnd"] = fair_min
+        out["fair_price_max_vnd"] = fair_max
         return out

@@ -65,6 +65,8 @@ class TrainingConfig:
     n_trials: int = 25
     early_stopping_rounds: int = 50
     random_state: int = 42
+    thread_count: int = -1
+    deduplicate_features: bool = True
     search_space: OptunaSearchSpace = field(default_factory=OptunaSearchSpace)
 
     @classmethod
