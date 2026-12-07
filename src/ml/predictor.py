@@ -65,3 +65,36 @@ class LaptopPricePredictor:
         out["fair_price_min_vnd"] = fair_min
         out["fair_price_max_vnd"] = fair_max
         return out
+
+
+def run_batch_prediction(
+    gold_dir: str = "./data/features/gold_layer",
+    model_dir: str | None = None,
+    output_path: str = "data/predictions/predictions_latest.parquet",
+) -> int:
+    """Load Gold parquet, run batch valuation, and write predictions parquet."""
+    from pathlib import Path
+    from src.ml.dataset import load_gold_dataset
+
+    resolved_model_dir = model_dir or (
+        "./models/pricing/latest"
+        if Path("./models/pricing/latest/catboost_model.cbm").exists()
+        else "./models/pricing"
+    )
+    df = load_gold_dataset(gold_dir)
+    preds_df = pd.DataFrame(LaptopPricePredictor(resolved_model_dir).predict_batch(df)).reset_index(drop=True)
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    preds_df.to_parquet(out, index=False)
+    return len(preds_df)
+
+
+if __name__ == "__main__":
+    import os
+
+    count = run_batch_prediction(
+        gold_dir=os.getenv("DATALAKE_GOLD_DIR", "./data/features/gold_layer"),
+        model_dir=os.getenv("SERVING_MODEL_DIR"),
+        output_path=os.getenv("PREDICTIONS_OUTPUT_PATH", "data/predictions/predictions_latest.parquet"),
+    )
+    print(f"Predicted target for {count} rows.")
