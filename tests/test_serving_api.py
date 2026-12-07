@@ -216,3 +216,24 @@ def test_degraded_mode_returns_503_when_model_missing_or_corrupt(tmp_path, monke
         h2 = client.get("/health")
         assert h2.status_code == 503
         assert h2.json()["model_loaded"] is False
+
+
+def test_s3_sync_runs_when_bucket_set_without_explicit_model_dir(tmp_path, monkeypatch):
+    from unittest.mock import patch
+    from serving.app import _sync_model_from_s3_if_configured
+
+    monkeypatch.delenv("SERVING_MODEL_DIR", raising=False)
+    monkeypatch.setenv("AWS_S3_BUCKET", "my-test-bucket")
+    target = tmp_path / "models" / "latest"
+
+    with (
+        patch("serving.app.shutil.which", return_value="aws"),
+        patch("serving.app.subprocess.run") as mock_run,
+    ):
+        _sync_model_from_s3_if_configured(target)
+
+    mock_run.assert_called_once_with(
+        ["aws", "s3", "sync", "s3://my-test-bucket/models/pricing/latest/", str(target)],
+        check=True,
+        timeout=60,
+    )

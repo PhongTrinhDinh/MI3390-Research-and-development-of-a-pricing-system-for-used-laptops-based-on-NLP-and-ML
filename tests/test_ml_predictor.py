@@ -137,3 +137,31 @@ def test_predictor_uses_asymmetric_calibration_bounds_when_present(tmp_path):
     upper = result["fair_price_max_vnd"] - result["predicted_price_vnd"]
     lower = result["predicted_price_vnd"] - result["fair_price_min_vnd"]
     assert upper > lower
+
+
+def test_run_batch_prediction_writes_parquet(tmp_path):
+    from src.ml.config import ID_COL, TARGET_LOG_COL, TARGET_RAW_COL
+    from src.ml.predictor import run_batch_prediction
+
+    X, y = _make_training_df(12)
+    cols = list(X.columns)
+    model = CatBoostRegressor(iterations=10, depth=3, verbose=False, allow_writing_files=False)
+    model.fit(X, y, cat_features=list(CATEGORICAL_COLS))
+    model_dir = tmp_path / "model"
+    save_model_artifacts(model, str(model_dir), {"test_metrics": {"rel_error_p80": 0.15}}, cols)
+
+    gold_df = X.copy()
+    gold_df[ID_COL] = [f"id_{i}" for i in range(len(X))]
+    gold_df[TARGET_LOG_COL] = y
+    gold_df[TARGET_RAW_COL] = np.expm1(y)
+    gold_dir = tmp_path / "gold"
+    gold_dir.mkdir()
+    gold_df.to_parquet(gold_dir / "part-0.parquet", index=False)
+
+    out_path = tmp_path / "preds" / "predictions_latest.parquet"
+    count = run_batch_prediction(str(gold_dir), str(model_dir), str(out_path))
+    assert count == 12
+    assert out_path.exists()
+    written = pd.read_parquet(out_path)
+    assert "predicted_price_vnd" in written.columns
+    assert len(written) == 12
