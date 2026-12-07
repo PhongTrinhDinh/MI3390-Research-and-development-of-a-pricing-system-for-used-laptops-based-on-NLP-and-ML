@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import math
 import os
+import shutil
+import subprocess
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -33,9 +35,28 @@ def _resolve_model_dir() -> Path:
     return Path(os.getenv("MODEL_PRICING_DIR", "./models/pricing")) / "latest"
 
 
+def _sync_model_from_s3_if_configured(model_dir: Path) -> None:
+    """Sync latest CatBoost artifacts from S3 on startup when AWS_S3_BUCKET is set."""
+    bucket = os.getenv("AWS_S3_BUCKET")
+    if not bucket or os.getenv("SERVING_MODEL_DIR"):
+        return
+    aws_bin = shutil.which("aws")
+    if not aws_bin:
+        logger.warning("AWS_S3_BUCKET is set but 'aws' CLI was not found; using local model directory.")
+        return
+    s3_uri = f"s3://{bucket}/models/pricing/latest/"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        subprocess.run([aws_bin, "s3", "sync", s3_uri, str(model_dir)], check=True, timeout=60)
+        logger.info("Synced model artifacts from %s to %s", s3_uri, model_dir)
+    except Exception as exc:
+        logger.warning("Failed to sync model from %s (%s); falling back to local cache.", s3_uri, exc)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     model_dir = _resolve_model_dir()
+    _sync_model_from_s3_if_configured(model_dir)
     if (model_dir / "catboost_model.cbm").exists():
         try:
             app.state.predictor = LaptopPricePredictor(str(model_dir))
