@@ -35,6 +35,8 @@ jobs:
     needs: test
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    env:
+      BUCKET_NAME: ${{ secrets.AWS_S3_BUCKET }}
 
     steps:
       - name: Checkout repository
@@ -83,9 +85,11 @@ jobs:
           aws-region: ${{ secrets.AWS_REGION || 'ap-southeast-2' }}
 
       - name: Sync Parquet Layers & Models to AWS S3 Data Lake
-        env:
-          BUCKET_NAME: ${{ secrets.AWS_S3_BUCKET || 'chotot-laptop-datalake-2026-155079499635-ap-southeast-2-an' }}
         run: |
+          if [ -z "${BUCKET_NAME}" ]; then
+            echo "::error::AWS_S3_BUCKET secret is not configured."
+            exit 1
+          fi
           DATE_TAG=$(date +'%Y-%m-%d')
           echo "Bắt đầu đồng bộ Data Lake lên S3: s3://${BUCKET_NAME} ..."
 
@@ -110,6 +114,8 @@ jobs:
   ml_pipeline:
     needs: pipeline
     runs-on: ubuntu-latest
+    env:
+      BUCKET_NAME: ${{ secrets.AWS_S3_BUCKET }}
 
     steps:
       - name: Checkout repository
@@ -133,8 +139,6 @@ jobs:
           aws-region: ${{ secrets.AWS_REGION || 'ap-southeast-2' }}
 
       - name: Pull latest Gold Features from S3
-        env:
-          BUCKET_NAME: ${{ secrets.AWS_S3_BUCKET || 'chotot-laptop-datalake-2026-155079499635-ap-southeast-2-an' }}
         run: |
           mkdir -p data/features/gold_layer
           aws s3 sync s3://${BUCKET_NAME}/gold/latest/ data/features/gold_layer/
@@ -150,34 +154,26 @@ jobs:
       - name: Run Batch Prediction
         env:
           PYTHONPATH: .
-        run: |
-          mkdir -p data/predictions
-          python - << 'EOF'
-          import os
-          import pandas as pd
-          from src.ml.dataset import load_gold_dataset
-          from src.ml.predictor import LaptopPricePredictor
-          gold_dir = "./data/features/gold_layer"
-          model_dir = "./models/pricing/latest" if os.path.exists("./models/pricing/latest/catboost_model.cbm") else "./models/pricing"
-          df = load_gold_dataset(gold_dir)
-          predictor = LaptopPricePredictor(model_dir)
-          preds_df = pd.DataFrame(predictor.predict_batch(df)).reset_index(drop=True)
-          preds_df.to_parquet("data/predictions/predictions_latest.parquet", index=False)
-          print(f"Predicted target for {len(preds_df)} rows.")
-          EOF
+        run: python -m src.ml.predictor
 
       - name: Sync ML Model & Predictions to S3
         env:
-          BUCKET_NAME: ${{ secrets.AWS_S3_BUCKET || 'chotot-laptop-datalake-2026-155079499635-ap-southeast-2-an' }}
+          MIN_R2_LOG: "0.70"
         run: |
           DATE_TAG=$(date +'%Y-%m-%d')
           echo "Đồng bộ CatBoost model & predictions lên S3..."
           if [ -d "models/pricing/latest" ]; then
             aws s3 sync models/pricing/latest/ s3://${BUCKET_NAME}/models/pricing/date=${DATE_TAG}/
-            aws s3 sync models/pricing/latest/ s3://${BUCKET_NAME}/models/pricing/latest/ --delete
           fi
-
           if [ -f "data/predictions/predictions_latest.parquet" ]; then
             aws s3 cp data/predictions/predictions_latest.parquet s3://${BUCKET_NAME}/predictions/date=${DATE_TAG}/predictions.parquet
-            aws s3 cp data/predictions/predictions_latest.parquet s3://${BUCKET_NAME}/predictions/latest/predictions.parquet
+          fi
+
+          if python -c "import json, os, sys; m=json.load(open('models/pricing/latest/metadata.json')); r2=float(m.get('test_metrics',{}).get('r2_log',0)); min_r2=float(os.getenv('MIN_R2_LOG','0.70')); print(f'Quality Gate: r2_log={r2:.4f} (min={min_r2})'); sys.exit(0 if r2 >= min_r2 else 1)"; then
+            aws s3 sync models/pricing/latest/ s3://${BUCKET_NAME}/models/pricing/latest/ --delete
+            if [ -f "data/predictions/predictions_latest.parquet" ]; then
+              aws s3 cp data/predictions/predictions_latest.parquet s3://${BUCKET_NAME}/predictions/latest/predictions.parquet
+            fi
+          else
+            echo "::warning::Model quality gate failed (r2_log < ${MIN_R2_LOG}); keeping previous S3 latest/."
           fi
