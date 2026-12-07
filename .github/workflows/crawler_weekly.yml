@@ -1,6 +1,10 @@
 name: Weekly Laptop Crawler & Medallion ETL to S3
 
 on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
   schedule:
     - cron: '0 0 * * 1'  # 00:00 Thứ 2 hàng tuần (UTC)
   workflow_dispatch:
@@ -29,6 +33,7 @@ jobs:
 
   pipeline:
     needs: test
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
 
     steps:
