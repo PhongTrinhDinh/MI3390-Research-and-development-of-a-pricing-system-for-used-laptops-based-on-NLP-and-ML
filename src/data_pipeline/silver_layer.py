@@ -2,9 +2,12 @@ import os
 from src.utils.logger import get_logger
 from src.utils.spark_utils import get_spark_session
 from pyspark.sql import SparkSession
+from pyspark.sql.window import Window
 from pyspark.sql.functions import (
     col,
+    desc_nulls_last,
     lit,
+    row_number,
     when,
     coalesce,
     regexp_replace,
@@ -120,6 +123,15 @@ def resolve_canonical_resolution_udf(title, desc, res_text):
     return res if res else "unknown"
 
 
+def _deduplicate_by_latest(df):
+    """Giữ lại bản ghi mới nhất theo list_id dựa trên crawled_at và _ingested_at."""
+    ts_cols = [c for c in ("crawled_at", "_ingested_at") if c in df.columns]
+    if not ts_cols:
+        return df.dropDuplicates(["list_id"])
+    win = Window.partitionBy("list_id").orderBy(*[desc_nulls_last(col(c)) for c in ts_cols])
+    return df.withColumn("_rn", row_number().over(win)).filter(col("_rn") == 1).drop("_rn")
+
+
 def process_silver_layer(spark: SparkSession = None):
     is_owner = False
     if spark is None:
@@ -135,7 +147,7 @@ def process_silver_layer(spark: SparkSession = None):
     logger.info(f"Reading data from Bronze: {bronze_dir}")
 
     try:
-        df_bronze = spark.read.parquet(bronze_dir).dropDuplicates(["list_id"])
+        df_bronze = _deduplicate_by_latest(spark.read.parquet(bronze_dir))
 
         # 1. Ép kiểu và chọn lọc dữ liệu từ Bronze
         df_flat = df_bronze.select(
@@ -246,7 +258,7 @@ def process_silver_layer(spark: SparkSession = None):
         cpu_model_clean = regexp_replace(cpu_model_raw, r"^core\s*", "")
         cpu_model_clean = regexp_replace(cpu_model_clean, r"^i([3579])[\s-]?(\d{3,5}[a-z0-9]*)", "i$1-$2")
         cpu_model_clean = regexp_replace(cpu_model_clean, r"^r([3579])[- ]?", "ryzen $1 ")
-        cpu_model_clean = regexp_replace(cpu_model_clean, r"^m([1-4])(pro|max|ultra)", "m$1 $2")
+        cpu_model_clean = regexp_replace(cpu_model_clean, r"^m([1-9])(pro|max|ultra)", "m$1 $2")
         cpu_model_val = trim(regexp_replace(cpu_model_clean, r"\s+", " "))
 
         # Tách CPU Family
@@ -260,7 +272,7 @@ def process_silver_layer(spark: SparkSession = None):
             .when(cpu_model_val.rlike(r"ryzen\s*5|^r5"), lit("ryzen-5"))
             .when(cpu_model_val.rlike(r"ryzen\s*7|^r7"), lit("ryzen-7"))
             .when(cpu_model_val.rlike(r"ryzen\s*9|^r9"), lit("ryzen-9"))
-            .when(cpu_model_val.rlike(r"^m[1-4]"), lit("apple-m"))
+            .when(cpu_model_val.rlike(r"^m[1-9]"), lit("apple-m"))
             .when(title_c.rlike(r"\bceleron\b|\bpentium\b"), lit("intel-entry"))
             .otherwise(lit("unknown"))
         )
@@ -280,8 +292,8 @@ def process_silver_layer(spark: SparkSession = None):
         amd_sku_digits = regexp_extract(cpu_model_val, r"ryzen\s*[3579]\s*(?:pro\s*)?(\d)\d{3}", 1)
         gen_amd = when(amd_sku_digits != "", amd_sku_digits.cast("integer")).otherwise(lit(None))
 
-        # Apple: M1 -> 1, M2 -> 2, M3 -> 3, M4 -> 4
-        apple_m_digit = regexp_extract(cpu_model_val, r"m([1-4])", 1)
+        # Apple: M1 -> 1, ..., M9 -> 9
+        apple_m_digit = regexp_extract(cpu_model_val, r"m([1-9])", 1)
         gen_apple = when(apple_m_digit != "", apple_m_digit.cast("integer")).otherwise(lit(None))
 
         # Ultra: thế hệ tương đương 14

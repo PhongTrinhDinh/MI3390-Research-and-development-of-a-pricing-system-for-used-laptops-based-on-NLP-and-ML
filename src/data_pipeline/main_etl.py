@@ -96,7 +96,7 @@ def run_etl_pipeline(spark: SparkSession = None) -> dict:
         # ----------------------------------------------------------------------
         t0 = time.time()
         logger.info("[3/3] Activating Gold layer...")
-        df_gold, pipeline_model = process_gold_layer(spark=spark)
+        df_gold = process_gold_layer(spark=spark)
         g_time = round(time.time() - t0, 2)
         g_count = df_gold.count() if df_gold is not None else 0
         metrics["gold"] = {"duration_sec": g_time, "row_count": g_count}

@@ -8,8 +8,12 @@ from typing import Any
 import gradio as gr
 import httpx
 from fastapi import FastAPI
+from gradio.components.base import Component
 
 from serving.schemas import TaxonomyResponse, get_ui_taxonomy
+
+# shortcut: shield Gradio ABC components from zope.interface ClassProvides descriptor when scrapy is imported in the same process
+Component.__provides__ = None
 
 NONE_SERIES = "__NONE__"
 

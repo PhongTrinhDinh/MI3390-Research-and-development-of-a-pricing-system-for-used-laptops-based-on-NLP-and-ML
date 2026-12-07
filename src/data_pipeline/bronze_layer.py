@@ -99,8 +99,8 @@ def ingest_bronze_layer(spark: SparkSession = None):
 
     # Cấu hình kết nối MongoDB
     mongo_uri = os.getenv("MONGO_URI", "mongodb://localhost:27017")
-    db_name = os.getenv("MONGO_DB", "chotot_db")
-    coll_name = os.getenv("MONGO_COLL_RAW", "raw_laptops")
+    db_name = os.getenv("MONGO_DB") or os.getenv("MONGO_DATABASE", "scrapy_db")
+    coll_name = os.getenv("MONGO_COLL_RAW", "Laptop_Crawler")
     output_dir = os.getenv("DATALAKE_BRONZE_DIR", "./data/raw/bronze_layer")
 
     logger.info(f"Connecting to MongoDB via pymongo: {db_name}.{coll_name}")
@@ -135,7 +135,7 @@ def ingest_bronze_layer(spark: SparkSession = None):
 
         # 6. Ghi Parquet vào Data Lake phân vùng theo _ingested_date
         logger.info(f"Writing data in Bronze layer to {output_dir}")
-        df_bronze.write.format("parquet").mode("append").partitionBy("_ingested_date").save(output_dir)
+        df_bronze.write.format("parquet").mode("overwrite").partitionBy("_ingested_date").save(output_dir)
         logger.info("Successfully finished Bronze layer ingestion.")
         return df_bronze
 

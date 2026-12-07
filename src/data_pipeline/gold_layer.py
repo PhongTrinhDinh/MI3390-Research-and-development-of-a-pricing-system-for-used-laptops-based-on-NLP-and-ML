@@ -2,7 +2,6 @@ import os
 from src.utils.logger import get_logger
 from src.utils.spark_utils import get_spark_session
 from pyspark.sql import SparkSession
-from pyspark.ml import Pipeline
 from pyspark.sql.functions import (
     col,
     lit,
@@ -13,12 +12,7 @@ from pyspark.sql.functions import (
     regexp_extract,
     log1p,
 )
-from pyspark.ml.feature import (
-    StringIndexer,
-    OneHotEncoder,
-    VectorAssembler,
-    Imputer,
-)
+from pyspark.ml.feature import Imputer
 
 logger = get_logger(__name__, log_file="logs/etl_pipeline/gold.log")
 
@@ -34,7 +28,6 @@ def process_gold_layer(spark: SparkSession = None):
 
     silver_dir = os.getenv("DATALAKE_SILVER_DIR", "./data/processed/silver_layer")
     gold_dir = os.getenv("DATALAKE_GOLD_DIR", "./data/features/gold_layer")
-    model_artifact_dir = os.getenv("MODEL_TRANSFORMER_DIR", "./models/transformers")
 
     logger.info(f"Reading data from Silver layer: {silver_dir}")
 
@@ -163,60 +156,21 @@ def process_gold_layer(spark: SparkSession = None):
                 df_clean = df_clean.withColumn(c, col(c).cast("float"))
 
         
-        # 5. Xây dựng ML Pipeline Transformers (Imputer, Indexer, OHE, Assembler)
-        
-        stages = []
-
-        # 5.1. Imputer cho các giá trị số còn thiếu (Median strategy)
+        # 5. Imputer cho các giá trị số còn thiếu (Median strategy) & Tabular Clean Output
         imputer = Imputer(
             inputCols=numeric_cols,
             outputCols=[f"{c}_imputed" for c in numeric_cols]
         ).setStrategy("median")
-        stages.append(imputer)
-
-        # 5.2. StringIndexer + OneHotEncoder cho các biến phân loại
-        indexer = StringIndexer(
-            inputCols=categorical_cols,
-            outputCols=[f"{c}_idx" for c in categorical_cols],
-            handleInvalid="keep"
-        )
-        encoder = OneHotEncoder(
-            inputCols=[f"{c}_idx" for c in categorical_cols],
-            outputCols=[f"{c}_ohe" for c in categorical_cols],
-            handleInvalid="keep"
-        )
-        stages.extend([indexer, encoder])
-
-        # 5.3. VectorAssembler gom toàn bộ đặc trưng vào cột `features`
-        # Sử dụng handleInvalid="keep" để không âm thầm drop bất kỳ dòng dữ liệu nào
-        assembler_inputs = (
-            binary_cols
-            + [f"{c}_imputed" for c in numeric_cols]
-            + [f"{c}_ohe" for c in categorical_cols]
-        )
-        assembler = VectorAssembler(
-            inputCols=assembler_inputs,
-            outputCol="features",
-            handleInvalid="keep"
-        )
-        stages.append(assembler)
-
-        
-        # 6. Fit Pipeline, Transform & Lưu Trữ Artifacts
-        pipeline = Pipeline(stages=stages)
-        pipeline_model = pipeline.fit(df_clean)
-        df_gold = pipeline_model.transform(df_clean)
+        df_gold = imputer.fit(df_clean).transform(df_clean)
 
         # Tạo biến mục tiêu chuẩn hóa Log-Price song song với target_price
         df_gold = df_gold.withColumn("log_price", log1p(col("target_price")))
 
-        # Dual-Format Output: Lưu song song cột Vector (cho PySpark ML) và các cột Tabular Clean (cho Scikit-Learn/XGBoost/LightGBM)
         tabular_numeric_cols = [f"{c}_imputed" for c in numeric_cols]
         df_gold_output = df_gold.select(
             "post_id",
             "target_price",
             "log_price",
-            "features",
             *binary_cols,
             *tabular_numeric_cols,
             *categorical_cols,
@@ -232,12 +186,8 @@ def process_gold_layer(spark: SparkSession = None):
             .mode("overwrite") \
             .save(gold_dir)
 
-        logger.info(f"Saving PipelineModel artifact to: {model_artifact_dir}")
-        os.makedirs(model_artifact_dir, exist_ok=True)
-        pipeline_model.write().overwrite().save(model_artifact_dir)
-
         logger.info("Successfully finished Gold layer Feature Engineering pipeline.")
-        return df_gold_output, pipeline_model
+        return df_gold_output
 
     except Exception as e:
         logger.error(f"Error in Gold layer Feature Engineering: {e}")

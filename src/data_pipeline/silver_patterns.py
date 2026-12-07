@@ -136,10 +136,10 @@ AMD_MODEL_PATTERN = w(
     r"(?:amd\s*)?(ryzen\s*[3579](?:\s*pro)?(?:\s*\d{4}(?:hx|hs|h|u|ge|g|x3d|x)?)?|r[3579][-\s]?\d{4}(?:hx|hs|h|u|ge|g|x3d|x)?)"
 )
 
-# Apple Silicon: M1, M2 Pro, M3 Max, M4
-# Loại trừ M.2 NVMe: (?![\s-]*(?:nvme|sata|ssd|pcie|2280|2242|2230|\.2))
-APPLE_M_PATTERN = w(
-    r"(m[1-4](?:\s*(?:pro|max|ultra))?)(?![\s-]*(?:nvme|sata|ssd|pcie|2280|2242|2230|\.2))"
+# Apple Silicon: M1..M9 (Pro/Max/Ultra) — loại trừ Intel Core m5-6y54 và SSD M.2
+APPLE_M_PATTERN = (
+    r"(?<!core )(?<!ssd )(?<!nvme )(?<!khe )(?<!slot )"
+    + w(r"(m[1-9](?:\s*(?:pro|max|ultra))?)(?!-\d)(?![\s-]*(?:nvme|sata|ssd|pcie|2280|2242|2230|\.2|trống|slot))")
 )
 
 # ----------------- GPU Patterns -----------------
@@ -157,7 +157,7 @@ GPU_INTEGRATED_PATTERN = w(
     r"uhd(?:\s*graphics)?(?:\s*\d{3})?|"
     r"intel\s*hd(?:\s*graphics)?(?:\s*\d{3,4})?|"
     r"radeon\s*(?:graphics|vega\s*\d*)|"
-    r"apple\s*gpu|m[1-4]\s*(?:gpu|\d+\s*core))"
+    r"apple\s*(?:m[1-9]\s*)?gpu|m[1-9]\s*(?:gpu|\d+\s*core))"
 )
 
 # ----------------- Screen Size & Resolution -----------------
