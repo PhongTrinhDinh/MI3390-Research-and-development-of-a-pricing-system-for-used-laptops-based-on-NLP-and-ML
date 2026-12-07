@@ -213,3 +213,69 @@ class MetadataResponse(BaseModel):
     params: dict[str, Any]
     best_iteration: int | None = None
     test_metrics: dict[str, Any] = Field(default_factory=dict)
+
+
+class CpuTierOption(BaseModel):
+    name: str
+    brand: str
+    locked_gen: int | None = None
+    default_gen: int
+
+
+class ResolutionOption(BaseModel):
+    name: str
+    pixels: str
+
+
+class TaxonomyResponse(BaseModel):
+    taxonomy_version: str
+    brands: list[str]
+    series_by_brand: dict[str, list[str]]
+    cpu_tiers: list[CpuTierOption]
+    dedicated_gpus: list[str]
+    integrated_gpus: list[str]
+    ram_options_gb: list[int]
+    ssd_options_gb: list[int]
+    hdd_options_gb: list[int]
+    resolutions: list[ResolutionOption]
+
+
+def _resolve_cpu_gen_rule(name: str, brand: str) -> tuple[int | None, int]:
+    low = name.lower()
+    default_gen = int(_map_cpu_specs(name, None, brand)[2])
+    if re.match(r"^core\s*i[3579]$", low) or re.match(r"^ryzen\s*[3579]$", low):
+        return None, default_gen
+    return default_gen, default_gen
+
+
+def get_ui_taxonomy() -> TaxonomyResponse:
+    brands = [b["canonical_name"] for b in _TAXONOMY["brands"]]
+    series_by_brand = {
+        b: [s["canonical_name"] for s in _LAPTOP_SERIES if s["brand"] == b]
+        for b in brands
+    }
+    cpu_tiers = [
+        CpuTierOption(
+            name=t["canonical_name"],
+            brand=t["brand"],
+            locked_gen=locked,
+            default_gen=default,
+        )
+        for t in _TAXONOMY["cpu"]["tiers"]
+        for locked, default in [_resolve_cpu_gen_rule(t["canonical_name"], t["brand"])]
+    ]
+    return TaxonomyResponse(
+        taxonomy_version=TAXONOMY_VERSION,
+        brands=brands,
+        series_by_brand=series_by_brand,
+        cpu_tiers=cpu_tiers,
+        dedicated_gpus=list(_DEDICATED_GPUS),
+        integrated_gpus=list(_INTEGRATED_GPUS),
+        ram_options_gb=list(_TAXONOMY["ram"]["standard_capacities_gb"]),
+        ssd_options_gb=list(_TAXONOMY["storage"]["standard_capacities_gb"]),
+        hdd_options_gb=[0, 250, 320, 500, 1000, 1024, 2048],
+        resolutions=[
+            ResolutionOption(name=r["canonical_name"], pixels=r["pixels"])
+            for r in _TAXONOMY["resolution"]["standards"]
+        ],
+    )

@@ -7,6 +7,8 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import RedirectResponse
+import gradio as gr
 
 from src.ml.predictor import LaptopPricePredictor
 from src.utils.logger import get_logger
@@ -16,7 +18,10 @@ from serving.schemas import (
     MetadataResponse,
     PredictionRequest,
     PredictionResponse,
+    TaxonomyResponse,
+    get_ui_taxonomy,
 )
+from serving.ui import create_gradio_app
 
 logger = get_logger("serving.app")
 
@@ -103,3 +108,18 @@ async def get_metadata(request: Request) -> MetadataResponse:
         best_iteration=meta.get("best_iteration"),
         test_metrics=meta.get("test_metrics", {}),
     )
+
+
+@app.get("/api/v1/taxonomy", response_model=TaxonomyResponse, tags=["Metadata"])
+async def get_taxonomy() -> TaxonomyResponse:
+    """Return structured hardware taxonomy options for dynamic UI cascading."""
+    return get_ui_taxonomy()
+
+
+@app.get("/", include_in_schema=False)
+async def root_redirect() -> RedirectResponse:
+    return RedirectResponse(url="/ui")
+
+
+gradio_demo = create_gradio_app(app)
+app = gr.mount_gradio_app(app, gradio_demo, path="/ui")
