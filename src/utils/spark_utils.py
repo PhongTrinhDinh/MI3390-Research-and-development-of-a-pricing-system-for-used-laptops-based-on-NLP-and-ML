@@ -15,10 +15,12 @@ def setup_spark_env():
     os.environ["PYSPARK_PYTHON"] = sys.executable
     os.environ["PYSPARK_DRIVER_PYTHON"] = sys.executable
 
-    # 2. Chuẩn hóa JAVA_HOME
+    # 2. Chuẩn hóa JAVA_HOME (hỗ trợ cả dấu '\' Windows lẫn '/' POSIX)
     java_home = os.environ.get("JAVA_HOME")
-    if java_home and java_home.rstrip("\\/").endswith("bin"):
-        os.environ["JAVA_HOME"] = os.path.dirname(java_home.rstrip("\\/"))
+    if java_home:
+        cleaned = java_home.rstrip("\\/")
+        if cleaned.endswith(("\\bin", "/bin")):
+            os.environ["JAVA_HOME"] = cleaned[:-4]
 
     # 3. Tự động liên kết HADOOP_HOME nếu có thư mục C:\hadoop
     if "HADOOP_HOME" not in os.environ and os.path.exists(r"C:\hadoop"):
