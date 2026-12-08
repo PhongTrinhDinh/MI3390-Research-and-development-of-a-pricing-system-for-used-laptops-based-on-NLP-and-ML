@@ -1,0 +1,28 @@
+# Default-deny everything (blocks data/, .venv/, .git/, .env, crawler/, models/transformers/, logs/)
+*
+
+# Allowlist only Serving runtime files
+!requirements-serving.txt
+!serving/
+!serving/*.py
+!src/
+!src/ml/
+!src/ml/__init__.py
+!src/ml/artifacts.py
+!src/ml/config.py
+!src/ml/metrics.py
+!src/ml/predictor.py
+!src/utils/
+!src/utils/logger.py
+!docs/
+!docs/taxonomy_dictionary.json
+!models/
+!models/pricing/
+!models/pricing/latest/
+!models/pricing/latest/.gitkeep
+!models/pricing/latest/catboost_model.cbm
+!models/pricing/latest/metadata.json
+
+# Exclude Python bytecode caches
+**/__pycache__/
+**/*.py[cod]

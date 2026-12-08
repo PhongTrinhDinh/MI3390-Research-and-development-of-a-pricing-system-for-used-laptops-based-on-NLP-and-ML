@@ -1,12 +1,5 @@
 from __future__ import annotations
 import numpy as np
-from sklearn.metrics import (
-    root_mean_squared_error,
-    r2_score,
-    mean_absolute_percentage_error,
-    mean_absolute_error,
-    median_absolute_error,
-)
 
 def log_to_vnd(y: np.ndarray, smearing_factor: float = 1.0) -> np.ndarray:
     y = np.asarray(y, dtype=float)
@@ -14,6 +7,14 @@ def log_to_vnd(y: np.ndarray, smearing_factor: float = 1.0) -> np.ndarray:
     return np.clip(np.expm1(y) * float(smearing_factor), a_min=0.0, a_max=None)
 
 def evaluate_prediction(y_true, y_pred, y_raw=None, smearing_factor: float = 1.0) -> dict[str, float]:
+    from sklearn.metrics import (
+        root_mean_squared_error,
+        r2_score,
+        mean_absolute_percentage_error,
+        mean_absolute_error,
+        median_absolute_error,
+    )
+
     y_true = np.asarray(y_true, dtype=float)
     y_pred = np.asarray(y_pred, dtype=float)
     vnd_pred = log_to_vnd(y_pred, smearing_factor=smearing_factor)

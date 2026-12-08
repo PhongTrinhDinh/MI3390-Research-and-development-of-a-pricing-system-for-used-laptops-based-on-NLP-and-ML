@@ -56,3 +56,16 @@ def test_evaluate_prediction_uses_y_raw_directly_and_smearing():
     m_smear = evaluate_prediction(y_log, y_log, y_raw=y_raw, smearing_factor=1.1)
     assert m_plain["mae_vnd"] == 0.0
     assert m_smear["mae_vnd"] > 0.0
+
+
+def test_log_to_vnd_does_not_require_sklearn(monkeypatch):
+    import importlib
+    import sys
+    import src.ml.metrics as metrics_mod
+
+    monkeypatch.setitem(sys.modules, "sklearn", None)
+    monkeypatch.setitem(sys.modules, "sklearn.metrics", None)
+    reloaded = importlib.reload(metrics_mod)
+    out = reloaded.log_to_vnd(np.array([np.log1p(12_000_000.0)]))
+    assert np.isclose(out[0], 12_000_000.0, rtol=1e-6)
+    importlib.reload(metrics_mod)

@@ -20,6 +20,7 @@ fastapi
 uvicorn[standard]
 httpx
 gradio>=5.0,<7.0
+boto3
 
 # Testing
 pytest

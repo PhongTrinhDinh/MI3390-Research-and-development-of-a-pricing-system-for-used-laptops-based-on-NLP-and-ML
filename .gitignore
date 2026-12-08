@@ -26,7 +26,12 @@ data/interim/
 #data/features/
 datasets/
 artifacts/
-models/
+models/*
+!models/pricing/
+models/pricing/*
+!models/pricing/latest/
+models/pricing/latest/*
+!models/pricing/latest/.gitkeep
 checkpoints/
 *.ckpt
 *.pt

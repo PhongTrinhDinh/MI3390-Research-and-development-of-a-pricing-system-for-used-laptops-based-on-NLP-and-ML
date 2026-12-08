@@ -219,21 +219,62 @@ def test_degraded_mode_returns_503_when_model_missing_or_corrupt(tmp_path, monke
 
 
 def test_s3_sync_runs_when_bucket_set_without_explicit_model_dir(tmp_path, monkeypatch):
-    from unittest.mock import patch
+    from unittest.mock import MagicMock, patch
+    from serving.app import _sync_model_from_s3_if_configured
+
+    monkeypatch.delenv("SERVING_MODEL_DIR", raising=False)
+    monkeypatch.setenv("AWS_S3_BUCKET", "my-test-bucket")
+    monkeypatch.setenv("AWS_REGION", "ap-southeast-2")
+    target = tmp_path / "models" / "latest"
+
+    def _fake_download(bucket, key, dest_path):
+        from pathlib import Path
+
+        Path(dest_path).write_bytes(b"artifact-bytes")
+
+    mock_client = MagicMock()
+    mock_client.download_file.side_effect = _fake_download
+
+    with patch("serving.app.boto3.client", return_value=mock_client) as mock_boto_client:
+        _sync_model_from_s3_if_configured(target)
+
+    mock_boto_client.assert_called_once()
+    assert mock_boto_client.call_args.args == ("s3",)
+    assert mock_boto_client.call_args.kwargs["region_name"] == "ap-southeast-2"
+    assert mock_client.download_file.call_count == 2
+    assert (target / "catboost_model.cbm").read_bytes() == b"artifact-bytes"
+    assert (target / "metadata.json").read_bytes() == b"artifact-bytes"
+    assert not (target / ".catboost_model.cbm.tmp").exists()
+    assert not (target / ".metadata.json.tmp").exists()
+
+
+def test_s3_sync_failure_preserves_existing_local_model(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock, patch
+    from botocore.exceptions import ClientError
     from serving.app import _sync_model_from_s3_if_configured
 
     monkeypatch.delenv("SERVING_MODEL_DIR", raising=False)
     monkeypatch.setenv("AWS_S3_BUCKET", "my-test-bucket")
     target = tmp_path / "models" / "latest"
+    target.mkdir(parents=True)
+    (target / "catboost_model.cbm").write_bytes(b"existing-cbm")
+    (target / "metadata.json").write_bytes(b"existing-meta")
 
-    with (
-        patch("serving.app.shutil.which", return_value="aws"),
-        patch("serving.app.subprocess.run") as mock_run,
-    ):
+    def _fail_on_second(bucket, key, dest_path):
+        from pathlib import Path
+
+        if key.endswith("catboost_model.cbm"):
+            Path(dest_path).write_bytes(b"new-cbm-partial")
+            return
+        raise ClientError({"Error": {"Code": "404", "Message": "Not Found"}}, "GetObject")
+
+    mock_client = MagicMock()
+    mock_client.download_file.side_effect = _fail_on_second
+
+    with patch("serving.app.boto3.client", return_value=mock_client):
         _sync_model_from_s3_if_configured(target)
 
-    mock_run.assert_called_once_with(
-        ["aws", "s3", "sync", "s3://my-test-bucket/models/pricing/latest/", str(target)],
-        check=True,
-        timeout=60,
-    )
+    assert (target / "catboost_model.cbm").read_bytes() == b"existing-cbm"
+    assert (target / "metadata.json").read_bytes() == b"existing-meta"
+    assert not (target / ".catboost_model.cbm.tmp").exists()
+    assert not (target / ".metadata.json.tmp").exists()

@@ -3,11 +3,12 @@ from __future__ import annotations
 import asyncio
 import math
 import os
-import shutil
-import subprocess
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import boto3
+from botocore.config import Config
+from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
 import gradio as gr
@@ -35,22 +36,47 @@ def _resolve_model_dir() -> Path:
     return Path(os.getenv("MODEL_PRICING_DIR", "./models/pricing")) / "latest"
 
 
+_MODEL_ARTIFACT_FILES: tuple[str, ...] = ("catboost_model.cbm", "metadata.json")
+_S3_MODEL_PREFIX = "models/pricing/latest"
+
+
 def _sync_model_from_s3_if_configured(model_dir: Path) -> None:
-    """Sync latest CatBoost artifacts from S3 on startup when AWS_S3_BUCKET is set."""
+    """Download latest CatBoost artifacts from S3 on startup when AWS_S3_BUCKET is set."""
     bucket = os.getenv("AWS_S3_BUCKET")
     if not bucket or os.getenv("SERVING_MODEL_DIR"):
         return
-    aws_bin = shutil.which("aws")
-    if not aws_bin:
-        logger.warning("AWS_S3_BUCKET is set but 'aws' CLI was not found; using local model directory.")
-        return
-    s3_uri = f"s3://{bucket}/models/pricing/latest/"
+
+    s3_config = Config(
+        retries={"total_max_attempts": 2, "mode": "standard"},
+        connect_timeout=5,
+        read_timeout=30,
+    )
+    s3_client = boto3.client(
+        "s3",
+        region_name=os.getenv("AWS_REGION") or None,
+        config=s3_config,
+    )
     model_dir.mkdir(parents=True, exist_ok=True)
+    staged_files: list[tuple[Path, Path]] = []
     try:
-        subprocess.run([aws_bin, "s3", "sync", s3_uri, str(model_dir)], check=True, timeout=60)
-        logger.info("Synced model artifacts from %s to %s", s3_uri, model_dir)
-    except Exception as exc:
-        logger.warning("Failed to sync model from %s (%s); falling back to local cache.", s3_uri, exc)
+        for filename in _MODEL_ARTIFACT_FILES:
+            key = f"{_S3_MODEL_PREFIX}/{filename}"
+            tmp_path = model_dir / f".{filename}.tmp"
+            final_path = model_dir / filename
+            s3_client.download_file(bucket, key, str(tmp_path))
+            staged_files.append((tmp_path, final_path))
+        for tmp_path, final_path in staged_files:
+            tmp_path.replace(final_path)
+        logger.info("Synced model artifacts from s3://%s/%s/ to %s", bucket, _S3_MODEL_PREFIX, model_dir)
+    except (BotoCoreError, ClientError, OSError) as exc:
+        for filename in _MODEL_ARTIFACT_FILES:
+            (model_dir / f".{filename}.tmp").unlink(missing_ok=True)
+        logger.warning(
+            "Failed to sync model from s3://%s/%s/ (%s); falling back to local cache.",
+            bucket,
+            _S3_MODEL_PREFIX,
+            exc,
+        )
 
 
 @asynccontextmanager
