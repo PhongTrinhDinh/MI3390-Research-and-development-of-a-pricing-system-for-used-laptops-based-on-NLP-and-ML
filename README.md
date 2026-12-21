@@ -5,7 +5,7 @@
 [![Scrapy](https://img.shields.io/badge/Scrapy-2.12+-005C8A?style=for-the-badge&logo=scrapy&logoColor=white)](https://scrapy.org/)
 [![MongoDB](https://img.shields.io/badge/MongoDB-Atlas%20NoSQL-47A248?style=for-the-badge&logo=mongodb&logoColor=white)](https://www.mongodb.com/)
 [![AWS S3](https://img.shields.io/badge/AWS%20S3-Data%20Lake-569A31?style=for-the-badge&logo=amazons3&logoColor=white)](https://aws.amazon.com/s3/)
-[![Tests](https://img.shields.io/badge/PyTest-45%20Passed-green?style=for-the-badge&logo=pytest&logoColor=white)](https://docs.pytest.org/)
+[![Tests](https://img.shields.io/badge/PyTest-116%20Passed-green?style=for-the-badge&logo=pytest&logoColor=white)](https://docs.pytest.org/)
 [![Architecture](https://img.shields.io/badge/Architecture-Medallion%20(Lakehouse)-blue?style=for-the-badge)](#-architecture--data-flow)
 
 > **Dự án Đồ án 2 (MI3390) - Đại học Bách Khoa Hà Nội (HUST)**  
@@ -44,7 +44,7 @@ Hệ thống giải quyết bài toán trên bằng cách xây dựng một **Da
 - **Tự động hóa thu thập dữ liệu (Automated Ingestion)**: Scrapy Crawler tích hợp API gateway Chợ Tốt, thu nạp liên tục và lưu trữ vào MongoDB Atlas NoSQL.
 - **Kiến trúc Hồ dữ liệu Medallion (Lakehouse Architecture)**: Chuẩn hóa 3 tầng dữ liệu **Bronze (Raw) $\rightarrow$ Silver (Cleaned & NLP Enriched) $\rightarrow$ Gold (ML Feature Store)** trên nền tảng **Apache Spark (PySpark)** kết hợp định dạng **Parquet Snappy**.
 - **Engine trích xuất thông tin tiếng Việt (Vietnamese Domain-specific NLP Engine)**: Tự động bóc tách hơn **30+ thuộc tính kỹ thuật & thương mại** từ văn bản tự do với cơ chế ranh giới từ Unicode an toàn (`\p{L}\p{N}`).
-- **Sẵn sàng cho mô hình hóa (ML-Ready Feature Engineering)**: Đóng gói toàn bộ biến đổi (Imputer, StringIndexer, OneHotEncoder, VectorAssembler) thành **PySpark PipelineModel Artifacts**, sẵn sàng cho các thuật toán định giá tự động.
+- **Sẵn sàng cho mô hình hóa (ML-Ready Feature Table)**: Xuất bảng **26 cột dạng tabular** sạch (Parquet Snappy), giữ nguyên giá trị `NULL` ở cột số để bước huấn luyện CatBoost thực hiện median imputation riêng trên `X_train` (tránh data leakage).
 
 ---
 
@@ -75,21 +75,20 @@ flowchart TD
         end
 
         subgraph G_LAY["Gold Layer (ML Feature Store)"]
-            G1["Feature Engineering Pipeline\n- Price Outlier Filtering\n- Imputer (Median for Numerics)\n- StringIndexer & OneHotEncoder\n- VectorAssembler -> 'features' vector"]
-            G_PQ[("Gold Parquet (Snappy)\ndata/features/gold_layer\n3,669 ML-ready rows")]
-            G_MD[("Saved PipelineModel Artifact\nmodels/transformers/")]
+            G1["Feature Selection Pipeline\n- Price Outlier Filtering\n- Categorical Null -> 'unknown'\n- Preserve Numeric Nulls (Train-only Impute)\n- Log-Price Target (log1p)"]
+            G_PQ[("Gold Parquet (Snappy)\ndata/features/gold_layer\n26 tabular columns")]
         end
     end
 
     subgraph CLOUD["4. STORAGE & ORCHESTRATION"]
-        GHA["GitHub Actions CI/CD\n(Scheduled Weekly Cron & Manual Trigger)"]
+        GHA["GitHub Actions CI/CD\n(Weekly Cron, Quality Gate r2_log >= 0.70)"]
         S3[("AWS S3 Data Lake Bucket\nchotot-laptop-datalake-...")]
     end
 
-    subgraph SERVE["5. SERVING & ML (Roadmap)"]
-        ML_MOD["ML Pricing Models\n(Random Forest / GBT / XGBoost)"]
-        FAST_API["FastAPI Inference Service\n(serving/ - Sub-second latency)"]
-        WEB_UI["Interactive Dashboard & Valuation UI"]
+    subgraph SERVE["5. ML & SERVING"]
+        ML_MOD["CatBoost + Optuna Tuning\n(src/ml/trainer.py & predictor.py)"]
+        FAST_API["FastAPI Inference Service\n(serving/app.py - Atomic S3 Sync)"]
+        WEB_UI["Gradio Valuation UI\n(serving/ui.py & Docker Compose)"]
     end
 
     %% Connections
@@ -99,31 +98,30 @@ flowchart TD
     B1 -->|Write Columnar| B_PQ
     B_PQ -->|Read & Parse Unstructured Text| S1
     S1 -->|Write Enriched Specs| S_PQ
-    S_PQ -->|Filter & Encode Vectors| G1
+    S_PQ -->|Filter & Select Features| G1
     G1 -->|Write ML Datasets| G_PQ
-    G1 -->|Export Stages| G_MD
 
     GHA -.->|Triggers| SC
     GHA -.->|Triggers| B1
     G_PQ -.->|Sync Parquet| S3
-    G_MD -.->|Sync Model Artifacts| S3
+    ML_MOD -.->|Sync Artifacts + Predictions| S3
 
-    G_PQ -.->|Feature Input| ML_MOD
-    G_MD -.->|Transform Request| FAST_API
-    ML_MOD -.-> FAST_API
-    FAST_API -.-> WEB_UI
+    G_PQ -->|Feature Input| ML_MOD
+    S3 -.->|Atomic Startup Sync| FAST_API
+    ML_MOD --> FAST_API
+    FAST_API --> WEB_UI
 
     classDef sourceStyle fill:#ECEFF1,stroke:#607D8B,stroke-width:2px;
     classDef ingestStyle fill:#E8F5E9,stroke:#4CAF50,stroke-width:2px;
     classDef sparkStyle fill:#FFF3E0,stroke:#FF9800,stroke-width:2px;
     classDef cloudStyle fill:#E1F5FE,stroke:#03A9F4,stroke-width:2px;
-    classDef futureStyle fill:#F3E5F5,stroke:#9C27B0,stroke-width:2px,stroke-dasharray: 5 5;
+    classDef serveStyle fill:#F3E5F5,stroke:#9C27B0,stroke-width:2px;
 
     class CT sourceStyle;
     class SC,MG ingestStyle;
-    class B1,B_PQ,S1,S_PQ,G1,G_PQ,G_MD sparkStyle;
+    class B1,B_PQ,S1,S_PQ,G1,G_PQ sparkStyle;
     class GHA,S3 cloudStyle;
-    class ML_MOD,FAST_API,WEB_UI futureStyle;
+    class ML_MOD,FAST_API,WEB_UI serveStyle;
 ```
 
 ---
@@ -137,10 +135,10 @@ flowchart TD
 | **Big Data Engine** | **Apache Spark (PySpark 4.2+)** | Động cơ tính toán phân tán trong bộ nhớ (In-memory computing). Xử lý dữ liệu lớn, tính toán song song, tích hợp sẵn module PySpark MLlib và native Parquet IO. |
 | **Data Lake Format** | **Apache Parquet (Snappy)** | Định dạng lưu trữ dạng cột (Columnar format) chuẩn doanh nghiệp, tỷ lệ nén cao, tiết kiệm dung lượng đĩa, tối ưu đọc theo cột (predicate pushdown). |
 | **NLP & Text Mining** | **Python Regex + Unicode NFC** | Chuẩn hóa bảng mã tiếng Việt, xử lý ranh giới từ `(?<![\p{L}\p{N}])` và `(?![\p{L}\p{N}])` để bóc tách chính xác model CPU/GPU mà không bắt nhầm phụ âm. |
-| **Feature Engineering** | **PySpark ML Pipeline** | Chuẩn hóa quy trình tiền xử lý đặc trưng (Imputer $\rightarrow$ StringIndexer $\rightarrow$ OneHotEncoder $\rightarrow$ VectorAssembler) thành 1 artifact thống nhất, chống Data Leakage. |
+| **ML & Serving** | **CatBoost + Optuna + FastAPI + Gradio** | Huấn luyện trên bảng 26 cột với median imputation chỉ trên `X_train` (tránh leakage), phục vụ API & UI trong Docker image gọn nhẹ (không kéo `scikit-learn` vào runtime online). |
 | **Cloud Storage** | **AWS S3** | Kho lưu trữ đối tượng bền vững (99.999999999% durability), chi phí rẻ, đồng bộ hóa tự động dữ liệu Parquet và Model artifacts từ local lên cloud. |
-| **Orchestration & CI/CD** | **GitHub Actions** | Tự động hóa lịch chạy định kỳ (Weekly Cron: 00:00 Thứ 2 hàng tuần) từ Scrapy $\rightarrow$ PySpark ETL $\rightarrow$ Sync AWS S3 mà không cần duy trì server riêng. |
-| **Testing & Quality** | **PyTest + Unit Mocks** | Bộ 45 kịch bản kiểm thử tự động, mock JVM SparkContext để chạy nhanh trong môi trường CI/CD, đảm bảo độ tin cậy tuyệt đối cho code pipeline. |
+| **Orchestration & CI/CD** | **GitHub Actions** | Tự động hóa lịch chạy định kỳ (Weekly Cron: 00:00 Thứ 2 hàng tuần) từ Scrapy $\rightarrow$ PySpark ETL $\rightarrow$ Sync AWS S3 $\rightarrow$ Train/Predict + Quality Gate (`r2_log >= 0.70`). |
+| **Testing & Quality** | **PyTest + Unit Mocks** | Bộ **116 kịch bản kiểm thử tự động** phủ Crawler, Regex/Taxonomy, Spark ETL, ML pipeline và FastAPI/Gradio serving. |
 
 ---
 
@@ -174,13 +172,12 @@ data/
 - **Thương mại & Địa lý**: `warranty_months`, `has_warranty`, `has_bundle` (quà tặng kèm), `seller_rating`, `seller_sold_count`, `region_name`, `ward_name`.
 - **Data Lineage**: Mọi trường trích xuất đều đi kèm cột `*_src` (ghi nhận thuộc tính được bóc tách từ `title` hay `description` để phục vụ audit dữ liệu).
 
-#### Tầng 3: Gold Layer (ML Feature Store Parquet)
+#### Tầng 3: Gold Layer (ML Feature Store Parquet - 26 Cột Tabular)
 - **Data Cleansing Gate**: Lọc bỏ giá ảo không hợp lệ (giữ các tin có $500.000 \le \text{price} \le 200.000.000$ VNĐ).
-- **Missing Value Handling**:
-  - Imputer (Chiến lược **Median**) cho các biến số: `ram_gb`, `storage_gb`, `cpu_gen`, `screen_size_inch`, `seller_sold_count`, `year_production`.
-  - Gán nhãn `"unknown"` cho các biến phân loại thiếu dữ liệu.
-- **Categorical Encoding**: `StringIndexer` + `OneHotEncoder` với cờ `handleInvalid="keep"`.
-- **Vector Assembly**: Đóng gói toàn bộ biến nhị phân, biến số chuẩn hóa và vector OHE vào cột `features`.
+- **Missing Value Handling (Leak-free)**:
+  - Gán nhãn `"unknown"` cho các biến phân loại thiếu dữ liệu và `0` cho các cờ nhị phân thiếu dữ liệu.
+  - **Giữ nguyên giá trị `NULL` cho các biến số** (`ram_gb_imputed`, `ssd_gb_imputed`, `hdd_gb_imputed`, `cpu_gen_imputed`, `screen_size_inch_imputed`, `seller_sold_count_imputed`) ở tầng Gold; việc điền **Median** được thực hiện duy nhất trên `X_train` trong `src/ml/dataset.py` để tránh data leakage (lưu vào `metadata.json` để phục vụ inference).
+  - Các tin có đồng thời `ssd_gb_imputed = 0` và `hdd_gb_imputed = 0` được chuẩn hóa về `NaN` (khi train) và fallback sang median `ssd_gb_imputed` (khi batch/direct predict) để đồng nhất giữa train và serve.
 - **Target Variable**: Cung cấp song song `target_price` và `log_price` ($\ln(1 + \text{price})$) để triệt tiêu độ lệch phải (skewness) của biến giá.
 
 ### 4.3. Mô hình dữ liệu quan hệ (Star Schema Data Warehouse)
@@ -299,7 +296,7 @@ MONGO_COLL_RAW="Laptop_Crawler"
 DATALAKE_BRONZE_DIR="./data/raw/bronze_layer"
 DATALAKE_SILVER_DIR="./data/processed/silver_layer"
 DATALAKE_GOLD_DIR="./data/features/gold_layer"
-MODEL_TRANSFORMER_DIR="./models/transformers"
+MODEL_PRICING_DIR="./models/pricing"
 
 # AWS S3 Data Lake (Optional for Local runs)
 AWS_ACCESS_KEY_ID="your_aws_access_key"
@@ -341,12 +338,12 @@ python -m src.data_pipeline.gold_layer
 ```
 
 ### Bước 3: Chạy bộ kiểm thử tự động (Unit Tests)
-Dự án được bảo vệ bởi **45 unit tests** kiểm tra tính đúng đắn từ Crawler, Regex patterns, Spark ETL đến Data Quality Gates:
+Dự án được bảo vệ bởi **116 unit tests** kiểm tra từ Crawler, Regex/Taxonomy, Spark ETL, ML pipeline đến FastAPI/Gradio serving:
 ```bash
 pytest tests/
 ```
 ```text
-======================== 45 passed in 8.52s ========================
+======================== 116 passed ========================
 ```
 
 ### Bước 4: Khám phá phân tích dữ liệu (EDA Notebook)
@@ -399,23 +396,18 @@ Từ dữ liệu đã làm sạch ở tầng Silver, phân tích hệ số tươ
 - [x] Xây dựng kiến trúc Medallion Lakehouse 3 tầng (Bronze $\rightarrow$ Silver $\rightarrow$ Gold) bằng PySpark.
 - [x] Phát triển Regex/NLP Engine xử lý ngôn ngữ tự nhiên tiếng Việt cho 30+ linh kiện phần cứng.
 - [x] Thiết kế PySpark ML Feature Engineering Pipeline (Imputer, Indexer, Encoder, VectorAssembler).
-- [x] Viết trọn bộ 45 Unit Tests kiểm thử tự động toàn diện.
-- [x] Thiết lập CI/CD Workflow định kỳ hàng tuần qua GitHub Actions và đồng bộ hóa lên AWS S3.
+- [x] Viết trọn bộ **116 Unit Tests** kiểm thử tự động toàn diện (Crawler, ETL, ML, Serving).
+- [x] Thiết lập CI/CD Workflow định kỳ hàng tuần qua GitHub Actions, đồng bộ hóa AWS S3 và model quality gate (`r2_log >= 0.70`).
 
-### 🔄 Giai đoạn 2: Model Training & Evaluation (Đang tiến hành)
-- [x] Huấn luyện và so chuẩn (Benchmark) các mô hình hồi quy:
-  - Baseline: Linear Regression / Ridge Regression.
-  - Tree-based: Random Forest Regressor, Gradient-Boosted Trees (PySpark GBTRegressor).
-  - State-of-the-art: LightGBM / XGBoost Regressor.
-- [x] Tinh chỉnh siêu tham số (Hyperparameter Tuning qua Cross-Validation).
-- [x] Đánh giá độ chính xác qua các chỉ số: $R^2$, RMSE, MAE, MAPE.
+### ✅ Giai đoạn 2: Model Training & Evaluation (ĐÃ HOÀN THÀNH)
+- [x] Huấn luyện và so chuẩn (Benchmark) các mô hình hồi quy.
+- [x] Đóng gói quy trình CatBoost + Bayesian Tuning (Optuna) với leak-free train-only median imputation (`src/ml/`).
+- [x] Batch prediction CLI (`python -m src.ml.predictor`) và đánh giá qua các chỉ số: $R^2$, RMSE, MAE, MAPE.
 
-### 🚀 Giai đoạn 3: Serving & Productization (Kế hoạch tiếp theo)
-- [ ] Xây dựng RESTful API định giá thời gian thực bằng **FastAPI** (`serving/`).
-- [ ] Phát triển Web Dashboard giao diện người dùng: Cho phép người dùng dán tiêu đề/mô tả tin đăng laptop để hệ thống tự động bóc tách cấu hình và trả về:
-  - Giá định giá hợp lý (Fair Price Range).
-  - Phân tích độ hời của tin đăng (Good Deal / Overpriced / Fair Deal).
-- [ ] Đóng gói toàn bộ hệ thống bằng **Docker & Docker Compose**.
+### ✅ Giai đoạn 3: Serving & Productization (ĐÃ HOÀN THÀNH)
+- [x] Xây dựng RESTful API định giá bằng **FastAPI** (`serving/app.py`) với atomic S3 artifact sync khi khởi động.
+- [x] Phát triển giao diện **Gradio** (`serving/ui.py`) ước tính khoảng giá hợp lý (Fair Price Range).
+- [x] Đóng gói serving layer bằng **Docker & Docker Compose** gọn nhẹ (loại bỏ `scikit-learn` khỏi runtime online).
 
 ---
 

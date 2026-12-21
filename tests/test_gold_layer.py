@@ -16,14 +16,13 @@ def mock_spark_environment():
 
 
 def test_process_gold_layer_success(mock_spark_environment, tmp_path, monkeypatch):
-    """Kiểm tra toàn bộ luồng pipeline Gold Layer: lọc outlier giá, imputer, lưu Parquet, đóng Spark."""
+    """Kiểm tra toàn bộ luồng pipeline Gold Layer: lọc outlier giá, giữ null cột số (không Imputer), lưu Parquet, đóng Spark."""
     monkeypatch.setenv("DATALAKE_GOLD_DIR", str(tmp_path / "gold_layer"))
 
     mock_spark = MagicMock(name="SparkSession")
     mock_df_silver = MagicMock(name="DataFrameSilver")
     mock_df_transformed = MagicMock(name="DataFrameTransformed")
     mock_writer = MagicMock(name="DataFrameWriter")
-    mock_imputer_model = MagicMock(name="ImputerModel")
 
     # Spark read chain
     mock_spark.read.parquet.return_value = mock_df_silver
@@ -33,7 +32,18 @@ def test_process_gold_layer_success(mock_spark_environment, tmp_path, monkeypatc
     mock_df_transformed.withColumn.return_value = mock_df_transformed
     mock_df_transformed.drop.return_value = mock_df_transformed
     mock_df_transformed.fillna.return_value = mock_df_transformed
-    mock_df_transformed.columns = ["post_id", "target_price", "brand_name_src", "product_line_src"]
+    mock_df_transformed.columns = [
+        "post_id",
+        "target_price",
+        "brand_name_src",
+        "product_line_src",
+        "ram_gb",
+        "ssd_gb",
+        "hdd_gb",
+        "cpu_gen",
+        "screen_size_inch",
+        "seller_sold_count",
+    ]
 
     # Output writer chain
     mock_df_transformed.select.return_value = mock_df_transformed
@@ -41,17 +51,7 @@ def test_process_gold_layer_success(mock_spark_environment, tmp_path, monkeypatc
     mock_writer.option.return_value = mock_writer
     mock_writer.mode.return_value = mock_writer
 
-    mock_imputer_model.transform.return_value = mock_df_transformed
-
-    with (
-        patch("src.data_pipeline.gold_layer.get_spark_session", return_value=mock_spark) as mock_get_spark,
-        patch("src.data_pipeline.gold_layer.Imputer") as mock_imputer_cls,
-    ):
-        mock_imputer_inst = MagicMock(name="ImputerInstance")
-        mock_imputer_cls.return_value = mock_imputer_inst
-        mock_imputer_inst.setStrategy.return_value = mock_imputer_inst
-        mock_imputer_inst.fit.return_value = mock_imputer_model
-
+    with patch("src.data_pipeline.gold_layer.get_spark_session", return_value=mock_spark) as mock_get_spark:
         df_out = process_gold_layer()
 
         # 1. Kiểm tra khởi tạo SparkSession
@@ -66,11 +66,17 @@ def test_process_gold_layer_success(mock_spark_environment, tmp_path, monkeypatc
         # 4. Kiểm tra loại bỏ cột _src
         mock_df_transformed.drop.assert_called_once_with("brand_name_src", "product_line_src")
 
-        # 5. Kiểm tra Imputer median fit/transform
-        mock_imputer_cls.assert_called_once()
-        mock_imputer_inst.setStrategy.assert_called_once_with("median")
-        mock_imputer_inst.fit.assert_called_once()
-        mock_imputer_model.transform.assert_called_once()
+        # 5. Kiểm tra giữ nguyên cột số dạng *_imputed (không fit Imputer trên toàn bộ dataset)
+        created_cols = [call.args[0] for call in mock_df_transformed.withColumn.call_args_list]
+        for c in (
+            "ram_gb_imputed",
+            "ssd_gb_imputed",
+            "hdd_gb_imputed",
+            "cpu_gen_imputed",
+            "screen_size_inch_imputed",
+            "seller_sold_count_imputed",
+        ):
+            assert c in created_cols
 
         # 6. Kiểm tra select đúng tên cột Tabular Clean features (không còn cột features vector)
         expected_cols = [
@@ -134,6 +140,40 @@ def test_process_gold_layer_error_handling(mock_spark_environment):
 
         # Kiểm tra khối finally luôn gọi spark.stop()
         mock_spark.stop.assert_called_once()
+
+
+def test_process_gold_layer_preserves_existing_dir_on_write_failure(mock_spark_environment, tmp_path, monkeypatch):
+    """Kiểm tra thư mục Gold cũ không bị xóa trước khi ghi nếu Spark write thất bại."""
+    gold_dir = tmp_path / "gold_layer"
+    gold_dir.mkdir()
+    sentinel = gold_dir / "part-existing.parquet"
+    sentinel.write_bytes(b"existing-good-data")
+    monkeypatch.setenv("DATALAKE_GOLD_DIR", str(gold_dir))
+
+    mock_spark = MagicMock(name="SparkSession")
+    mock_df_silver = MagicMock(name="DataFrameSilver")
+    mock_df_transformed = MagicMock(name="DataFrameTransformed")
+    mock_writer = MagicMock(name="DataFrameWriter")
+
+    mock_spark.read.parquet.return_value = mock_df_silver
+    mock_df_silver.filter.return_value = mock_df_transformed
+    mock_df_transformed.withColumn.return_value = mock_df_transformed
+    mock_df_transformed.drop.return_value = mock_df_transformed
+    mock_df_transformed.fillna.return_value = mock_df_transformed
+    mock_df_transformed.columns = ["post_id", "target_price"]
+    mock_df_transformed.select.return_value = mock_df_transformed
+    mock_df_transformed.write.format.return_value = mock_writer
+    mock_writer.option.return_value = mock_writer
+    mock_writer.mode.return_value = mock_writer
+    mock_writer.save.side_effect = RuntimeError("disk full")
+
+    with patch("src.data_pipeline.gold_layer.get_spark_session", return_value=mock_spark):
+        with pytest.raises(RuntimeError, match="disk full"):
+            process_gold_layer()
+
+    assert sentinel.exists()
+    assert sentinel.read_bytes() == b"existing-good-data"
+    mock_spark.stop.assert_called_once()
 
 
 def test_hardware_extraction_and_gift_flags_regex():

@@ -165,3 +165,33 @@ def test_run_batch_prediction_writes_parquet(tmp_path):
     written = pd.read_parquet(out_path)
     assert "predicted_price_vnd" in written.columns
     assert len(written) == 12
+
+
+def test_predictor_masks_zero_storage_to_default_median(tmp_path):
+    X, y = _make_training_df(20)
+    cols = list(X.columns)
+    model = CatBoostRegressor(iterations=10, depth=3, verbose=False, allow_writing_files=False)
+    model.fit(X, y, cat_features=list(CATEGORICAL_COLS))
+    numeric_defaults = {c: 0.0 for c in NUMERIC_COLS}
+    numeric_defaults["ssd_gb_imputed"] = 256.0
+    meta = {
+        "schema": {
+            "feature_cols": cols,
+            "categorical_cols": list(CATEGORICAL_COLS),
+            "numeric_cols": list(NUMERIC_COLS),
+            "binary_cols": list(BINARY_COLS),
+            "numeric_defaults": numeric_defaults,
+        },
+        "test_metrics": {"rel_error_p80": 0.15},
+    }
+    save_model_artifacts(model, str(tmp_path), meta, cols)
+
+    predictor = LaptopPricePredictor(str(tmp_path))
+    aligned = predictor._align(
+        pd.DataFrame([
+            {"ssd_gb_imputed": 0.0, "hdd_gb_imputed": 0.0},
+            {"ssd_gb_imputed": 0.0, "hdd_gb_imputed": 1000.0},
+        ])
+    )
+    assert aligned["ssd_gb_imputed"].iloc[0] == 256.0
+    assert aligned["ssd_gb_imputed"].iloc[1] == 0.0

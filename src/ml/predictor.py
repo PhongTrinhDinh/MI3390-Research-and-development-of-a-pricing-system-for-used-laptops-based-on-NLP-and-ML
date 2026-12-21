@@ -28,10 +28,15 @@ class LaptopPricePredictor:
                 df[col] = "unknown" if col in self.categorical_cols else self.numeric_defaults.get(col, 0.0)
         for col in self.categorical_cols:
             df[col] = df[col].astype("string").fillna("unknown").astype(str) if col in df.columns else "unknown"
-        for col in set(BINARY_COLS) | set(NUMERIC_COLS):
-            if col in df.columns:
-                default_val = self.numeric_defaults.get(col, 0.0)
-                df[col] = pd.to_numeric(df[col], errors="coerce").fillna(default_val).astype("float32")
+        numeric_and_binary = [col for col in (set(BINARY_COLS) | set(NUMERIC_COLS)) if col in df.columns]
+        for col in numeric_and_binary:
+            df[col] = pd.to_numeric(df[col], errors="coerce").astype("float32")
+        # Mirror dataset.prepare_features without importing sklearn into the serving image
+        if "ssd_gb_imputed" in df.columns and "hdd_gb_imputed" in df.columns:
+            no_storage = (df["ssd_gb_imputed"] == 0) & (df["hdd_gb_imputed"] == 0)
+            df.loc[no_storage, "ssd_gb_imputed"] = np.nan
+        for col in numeric_and_binary:
+            df[col] = df[col].fillna(self.numeric_defaults.get(col, 0.0)).astype("float32")
         return df[self.feature_cols]
 
     def _compute_fair_bounds(self, y_log_arr: np.ndarray, vnd_arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:

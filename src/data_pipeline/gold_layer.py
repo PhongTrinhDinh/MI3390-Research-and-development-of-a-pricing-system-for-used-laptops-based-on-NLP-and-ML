@@ -12,7 +12,6 @@ from pyspark.sql.functions import (
     regexp_extract,
     log1p,
 )
-from pyspark.ml.feature import Imputer
 
 logger = get_logger(__name__, log_file="logs/etl_pipeline/gold.log")
 
@@ -153,18 +152,11 @@ def process_gold_layer(spark: SparkSession = None):
         ]
         for c in numeric_cols:
             if c in df_clean.columns:
-                df_clean = df_clean.withColumn(c, col(c).cast("float"))
+                df_clean = df_clean.withColumn(f"{c}_imputed", col(c).cast("float"))
 
         
-        # 5. Imputer cho các giá trị số còn thiếu (Median strategy) & Tabular Clean Output
-        imputer = Imputer(
-            inputCols=numeric_cols,
-            outputCols=[f"{c}_imputed" for c in numeric_cols]
-        ).setStrategy("median")
-        df_gold = imputer.fit(df_clean).transform(df_clean)
-
-        # Tạo biến mục tiêu chuẩn hóa Log-Price song song với target_price
-        df_gold = df_gold.withColumn("log_price", log1p(col("target_price")))
+        # 5. Keep numeric nulls intact so src.ml.dataset imputes on X_train only (no leakage)
+        df_gold = df_clean.withColumn("log_price", log1p(col("target_price")))
 
         tabular_numeric_cols = [f"{c}_imputed" for c in numeric_cols]
         df_gold_output = df_gold.select(
@@ -177,9 +169,6 @@ def process_gold_layer(spark: SparkSession = None):
         )
 
         logger.info(f"Saving Gold features Parquet to: {gold_dir}")
-        if os.path.exists(gold_dir):
-            import shutil
-            shutil.rmtree(gold_dir, ignore_errors=True)
         os.makedirs(gold_dir, exist_ok=True)
         df_gold_output.write.format("parquet") \
             .option("compression", "snappy") \
