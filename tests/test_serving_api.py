@@ -278,3 +278,125 @@ def test_s3_sync_failure_preserves_existing_local_model(tmp_path, monkeypatch):
     assert (target / "metadata.json").read_bytes() == b"existing-meta"
     assert not (target / ".catboost_model.cbm.tmp").exists()
     assert not (target / ".metadata.json.tmp").exists()
+
+
+def test_predict_rejects_cross_vendor_igpu_locked_gen_and_non_apple_18gb_ram(model_dir):
+    base = {
+        "brand": "Lenovo",
+        "series": "ThinkPad",
+        "cpu_tier": "Core i5",
+        "cpu_gen": 12,
+        "gpu_chip": "Intel Iris Xe Graphics",
+        "ram_gb": 16,
+        "ssd_gb": 512,
+        "resolution": "FHD",
+    }
+    with TestClient(app) as client:
+        assert client.post("/api/v1/predictions", json={**base, "gpu_chip": "AMD Radeon 780M"}).status_code == 422
+        assert client.post("/api/v1/predictions", json={**base, "ram_gb": 18}).status_code == 422
+        assert (
+            client.post(
+                "/api/v1/predictions",
+                json={
+                    **base,
+                    "brand": "Apple",
+                    "series": "MacBook Pro",
+                    "cpu_tier": "Apple M3",
+                    "cpu_gen": 14,
+                    "gpu_chip": "Apple Silicon GPU",
+                },
+            ).status_code
+            == 422
+        )
+        assert (
+            client.post(
+                "/api/v1/predictions",
+                json={
+                    **base,
+                    "brand": "Apple",
+                    "series": "MacBook Air",
+                    "cpu_tier": "Apple M3",
+                    "cpu_gen": 3,
+                    "gpu_chip": "Apple Silicon GPU",
+                    "touch_sensitive": "touch",
+                },
+            ).status_code
+            == 422
+        )
+        assert (
+            client.post(
+                "/api/v1/predictions",
+                json={**base, "resolution": "5K"},
+            ).status_code
+            == 422
+        )
+
+
+def test_predict_emits_ascii_x_input_warnings_header_while_preserving_response_body(model_dir):
+    payload = {
+        "brand": "Lenovo",
+        "series": "ThinkPad",
+        "cpu_tier": "Core i5",
+        "cpu_gen": 12,
+        "gpu_chip": "Intel Iris Xe Graphics",
+        "ram_gb": 16,
+        "ssd_gb": 512,
+        "resolution": "FHD",
+        "is_like_new": True,
+        "is_repaired": True,
+    }
+    with TestClient(app) as client:
+        resp = client.post("/api/v1/predictions", json=payload)
+        diag = client.post("/api/v1/predictions/validate", json=payload)
+    assert resp.status_code == 200
+    assert set(resp.json().keys()) == {"predicted_price_vnd", "fair_price_min_vnd", "fair_price_max_vnd"}
+    warn_hdr = resp.headers.get("x-input-warnings", "")
+    assert "S1_LIKE_NEW_AND_REPAIRED" in warn_hdr
+    warn_hdr.encode("ascii")
+
+    assert diag.status_code == 200
+    diag_body = diag.json()
+    assert diag_body["valid"] is True
+    assert any(w["code"] == "S1_LIKE_NEW_AND_REPAIRED" for w in diag_body["soft_warnings"])
+
+
+def test_validate_endpoint_returns_structured_errors_even_in_degraded_mode(tmp_path, monkeypatch):
+    monkeypatch.setenv("SERVING_MODEL_DIR", str(tmp_path / "missing"))
+    bad_payload = {
+        "brand": "Apple",
+        "series": "MacBook Air",
+        "cpu_tier": "Apple M3",
+        "cpu_gen": 3,
+        "gpu_chip": "Apple Silicon GPU",
+        "ram_gb": 16,
+        "ssd_gb": 512,
+        "resolution": "FHD",
+        "touch_sensitive": "touch",
+    }
+    with TestClient(app) as client:
+        diag = client.post("/api/v1/predictions/validate", json=bad_payload)
+    assert diag.status_code == 200
+    body = diag.json()
+    assert body["valid"] is False
+    assert any(e["code"] == "H5_APPLE_TOUCHSCREEN_UNSUPPORTED" for e in body["hard_errors"])
+
+
+def test_intel_mac_default_gen_is_10():
+    req = PredictionRequest(
+        brand="Apple",
+        series="MacBook Pro",
+        cpu_tier="Core i7",
+        gpu_chip="Intel Graphics",
+        ram_gb=16,
+        ssd_gb=512,
+        resolution="3K",
+    )
+    assert req.to_gold_features()["cpu_gen_imputed"] == 10.0
+
+
+def test_taxonomy_excludes_5k_resolution(model_dir):
+    with TestClient(app) as client:
+        resp = client.get("/api/v1/taxonomy")
+    assert resp.status_code == 200
+    res_names = [r["name"] for r in resp.json()["resolutions"]]
+    assert "5K" not in res_names
