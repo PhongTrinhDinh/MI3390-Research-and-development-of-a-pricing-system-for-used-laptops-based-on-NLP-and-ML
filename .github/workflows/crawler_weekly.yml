@@ -126,6 +126,7 @@ jobs:
           echo "2. Đồng bộ Silver Layer..."
           if [ -d "data/processed/silver_layer" ]; then
             aws s3 sync data/processed/silver_layer/ s3://${BUCKET_NAME}/silver/date=${DATE_TAG}/
+            aws s3 sync data/processed/silver_layer/ s3://${BUCKET_NAME}/silver/latest/ --delete
           fi
 
           echo "3. Đồng bộ Gold Layer (Features)..."
@@ -167,6 +168,30 @@ jobs:
         run: |
           mkdir -p data/features/gold_layer
           aws s3 sync s3://${BUCKET_NAME}/gold/latest/ data/features/gold_layer/
+
+      - name: Pull latest Silver Layer & Previous Production Model for Drift Evaluation
+        run: |
+          mkdir -p data/processed/silver_layer models/pricing/production_prev data/monitoring
+          aws s3 sync s3://${BUCKET_NAME}/silver/latest/ data/processed/silver_layer/ || true
+          aws s3 sync s3://${BUCKET_NAME}/models/pricing/latest/ models/pricing/production_prev/ || true
+
+      - name: Run Batch Drift & Ground-Truth Evaluation
+        env:
+          PYTHONPATH: .
+          ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
+        run: |
+          if [ -f "models/pricing/production_prev/catboost_model.cbm" ]; then
+            python -m src.monitoring.batch_evaluator \
+              --gold-dir data/features/gold_layer \
+              --silver-dir data/processed/silver_layer \
+              --model-dir models/pricing/production_prev \
+              --output data/monitoring/latest_batch_report.json
+            DATE_TAG=$(date +'%Y-%m-%d')
+            aws s3 sync data/monitoring/ s3://${BUCKET_NAME}/monitoring/date=${DATE_TAG}/
+            aws s3 cp data/monitoring/latest_batch_report.json s3://${BUCKET_NAME}/monitoring/latest_batch_report.json
+          else
+            echo "No previous production model found on S3; skipping batch drift evaluation."
+          fi
 
       - name: Train ML Pricing Model
         env:

@@ -21,8 +21,8 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends libgomp1 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 appuser \
-    && mkdir -p /app/models/pricing/latest \
-    && chown -R appuser:appuser /app/models
+    && mkdir -p /app/models/pricing/latest /app/logs/serving /app/logs/monitoring /app/data/monitoring \
+    && chown -R appuser:appuser /app/models /app/logs /app/data
 
 COPY requirements-serving.txt ./
 RUN pip install --no-cache-dir -r requirements-serving.txt

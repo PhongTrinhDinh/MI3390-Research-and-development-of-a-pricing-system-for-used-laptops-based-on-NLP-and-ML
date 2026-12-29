@@ -7,8 +7,9 @@ from catboost import CatBoostRegressor
 from src.ml.config import TrainingConfig, BINARY_COLS, NUMERIC_COLS, CATEGORICAL_COLS, TARGET_LOG_COL, TARGET_RAW_COL, ID_COL, FEATURE_COLS
 from src.ml.dataset import load_gold_dataset, split_dataset, impute_numeric_train_test
 from src.ml.tuner import tune_catboost_bayesian
-from src.ml.metrics import evaluate_prediction
+from src.ml.metrics import evaluate_prediction, log_to_vnd
 from src.ml.artifacts import save_model_artifacts
+from src.monitoring.reference import build_reference_profile
 from src.utils.logger import get_logger
 
 logger = get_logger("src.ml.trainer")
@@ -40,8 +41,29 @@ def run_training_pipeline(config: TrainingConfig | None = None) -> dict[str, Any
               'verbose': False,}
     model = CatBoostRegressor(**params)
     model.fit(X_train_imp, y_train, cat_features=list(CATEGORICAL_COLS), verbose=False)
-    y_pred_log = model.predict(X_test_imp)
+    y_pred_log = np.asarray(model.predict(X_test_imp), dtype=float)
     test_metrics = evaluate_prediction(y_test, y_pred_log, y_raw_test, smearing_factor=smearing_factor)
+    test_fair_min = log_to_vnd(y_pred_log + residual_log_q10, smearing_factor=smearing_factor)
+    test_fair_max = log_to_vnd(y_pred_log + residual_log_q90, smearing_factor=smearing_factor)
+    y_raw_test_arr = np.asarray(y_raw_test, dtype=float)
+    if y_raw_test_arr.size > 0:
+        in_range = (y_raw_test_arr >= test_fair_min) & (y_raw_test_arr <= test_fair_max)
+        test_metrics['interval_coverage'] = round(float(np.mean(in_range)), 6)
+
+    y_pred_train_log = np.asarray(model.predict(X_train_imp), dtype=float)
+    y_pred_train_vnd = log_to_vnd(y_pred_train_log, smearing_factor=smearing_factor)
+    train_fair_min = log_to_vnd(y_pred_train_log + residual_log_q10, smearing_factor=smearing_factor)
+    train_fair_max = log_to_vnd(y_pred_train_log + residual_log_q90, smearing_factor=smearing_factor)
+    reference_profile = build_reference_profile(
+        raw_gold_df=df,
+        X_train_prepared=X_train_imp,
+        y_train_log=y_train,
+        y_pred_train_vnd=y_pred_train_vnd,
+        fair_min_vnd=train_fair_min,
+        fair_max_vnd=train_fair_max,
+        test_metrics=test_metrics,
+    )
+
     out_dir = os.path.join(config.model_dir, 'latest')
     metadata = {
         'schema': {
@@ -61,7 +83,14 @@ def run_training_pipeline(config: TrainingConfig | None = None) -> dict[str, Any
         'test_metrics': test_metrics,
         'trials_summary': tuning.trials_summary 
     }
-    path = save_model_artifacts(model, out_dir, metadata, list(FEATURE_COLS), tuning.trials_summary)
+    path = save_model_artifacts(
+        model,
+        out_dir,
+        metadata,
+        list(FEATURE_COLS),
+        tuning.trials_summary,
+        reference_profile=reference_profile,
+    )
     
     return {
         'status': "SUCCESS",

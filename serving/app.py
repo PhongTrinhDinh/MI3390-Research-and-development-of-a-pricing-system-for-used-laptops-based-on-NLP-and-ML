@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import math
 import os
+import time
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -10,18 +12,28 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
+from prometheus_client import CONTENT_TYPE_LATEST
 
+from serving.metrics import MonitoringState, status_class_for
 from serving.schemas import (
     TAXONOMY_VERSION,
     HealthResponse,
     MetadataResponse,
+    MonitoringSummaryResponse,
+    PredictionFeedbackRequest,
+    PredictionFeedbackResponse,
     PredictionRequest,
     PredictionResponse,
     TaxonomyResponse,
     get_ui_taxonomy,
 )
+from src.ml.artifacts import load_reference_profile
 from src.ml.predictor import LaptopPricePredictor
+from src.monitoring.config import MonitoringConfig
+from src.monitoring.structured_logger import bind_log_context
 from src.utils.logger import get_logger
 
 logger = get_logger("serving.app")
@@ -42,6 +54,7 @@ def _resolve_frontend_dist() -> Path:
 
 
 _MODEL_ARTIFACT_FILES: tuple[str, ...] = ("catboost_model.cbm", "metadata.json")
+_OPTIONAL_ARTIFACT_FILES: tuple[str, ...] = ("reference_profile.json",)
 _S3_MODEL_PREFIX = "models/pricing/latest"
 
 
@@ -84,13 +97,55 @@ def _sync_model_from_s3_if_configured(model_dir: Path) -> None:
         )
 
 
+def _sync_optional_reference_from_s3_if_configured(model_dir: Path) -> None:
+    """Best-effort download of reference_profile.json without blocking startup if missing."""
+    bucket = os.getenv("AWS_S3_BUCKET")
+    if not bucket or os.getenv("SERVING_MODEL_DIR"):
+        return
+
+    s3_config = Config(
+        retries={"total_max_attempts": 1, "mode": "standard"},
+        connect_timeout=3,
+        read_timeout=15,
+    )
+    s3_client = boto3.client(
+        "s3",
+        region_name=os.getenv("AWS_REGION") or None,
+        config=s3_config,
+    )
+    for filename in _OPTIONAL_ARTIFACT_FILES:
+        tmp_path = model_dir / f".{filename}.tmp"
+        final_path = model_dir / filename
+        try:
+            s3_client.download_file(bucket, f"{_S3_MODEL_PREFIX}/{filename}", str(tmp_path))
+            tmp_path.replace(final_path)
+            logger.info("Synced optional monitoring artifact %s from s3://%s", filename, bucket)
+        except (BotoCoreError, ClientError, OSError):
+            tmp_path.unlink(missing_ok=True)
+
+
+async def _background_monitoring_loop(state: MonitoringState) -> None:
+    interval = max(float(state.config.drift_eval_interval_seconds), 5.0)
+    try:
+        while True:
+            await asyncio.sleep(interval)
+            state.collect_system_metrics()
+            state.refresh_online_drift()
+    except asyncio.CancelledError:
+        return
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     model_dir = _resolve_model_dir()
     _sync_model_from_s3_if_configured(model_dir)
+    _sync_optional_reference_from_s3_if_configured(model_dir)
+
+    baseline_metrics: dict[str, float] = {}
     if (model_dir / "catboost_model.cbm").exists():
         try:
             app.state.predictor = LaptopPricePredictor(str(model_dir))
+            baseline_metrics = dict((app.state.predictor.metadata.get("test_metrics") or {}))
             logger.info("Loaded LaptopPricePredictor from %s", model_dir)
         except Exception as exc:
             app.state.predictor = None
@@ -98,8 +153,31 @@ async def lifespan(app: FastAPI):
     else:
         app.state.predictor = None
         logger.warning("Model artifact not found at %s; serving in degraded mode.", model_dir)
-    yield
-    app.state.predictor = None
+
+    reference_profile = load_reference_profile(model_dir)
+    if not baseline_metrics and reference_profile:
+        baseline_metrics = dict(reference_profile.get("baseline_metrics") or {})
+
+    monitoring = MonitoringState(
+        taxonomy_version=TAXONOMY_VERSION,
+        config=MonitoringConfig.from_env(),
+        reference_profile=reference_profile,
+        baseline_metrics=baseline_metrics,
+    )
+    monitoring.set_model_loaded(app.state.predictor is not None)
+    app.state.monitoring = monitoring
+
+    monitor_task = asyncio.create_task(_background_monitoring_loop(monitoring))
+    try:
+        yield
+    finally:
+        monitor_task.cancel()
+        try:
+            await monitor_task
+        except asyncio.CancelledError:
+            pass
+        app.state.predictor = None
+        app.state.monitoring = None
 
 
 app = FastAPI(
@@ -108,6 +186,70 @@ app = FastAPI(
     description="Serving layer for used-laptop price prediction using CatBoost and Gold-level features.",
     lifespan=lifespan,
 )
+
+
+def _get_monitoring(request: Request) -> MonitoringState | None:
+    return getattr(request.app.state, "monitoring", None)
+
+
+def _resolve_route_label(request: Request) -> str:
+    route_obj = request.scope.get("route")
+    path = getattr(route_obj, "path", None)
+    if path and path != "/{asset_path:path}":
+        return str(path)
+    return "unmatched"
+
+
+@app.middleware("http")
+async def observability_middleware(request: Request, call_next):
+    request_id = request.headers.get("x-request-id") or f"req_{uuid.uuid4().hex[:12]}"
+    request.state.request_id = request_id
+    monitoring = _get_monitoring(request)
+    start = time.perf_counter()
+    method = request.method
+    initial_route = "unmatched"
+    status_code = 500
+
+    with bind_log_context(request_id=request_id, entry_point="online_api"):
+        if monitoring is not None:
+            initial_route = _resolve_route_label(request)
+            monitoring.metrics.http_requests_in_progress.labels(method=method, route=initial_route).inc()
+        try:
+            response = await call_next(request)
+            status_code = response.status_code
+            response.headers["X-Request-ID"] = request_id
+            return response
+        finally:
+            elapsed = time.perf_counter() - start
+            route_label = _resolve_route_label(request)
+            if monitoring is not None:
+                monitoring.metrics.http_requests_in_progress.labels(method=method, route=initial_route).dec()
+                monitoring.record_http_request(method, route_label, status_code, elapsed)
+                monitoring.access_logger.log_event(
+                    event="http_request",
+                    request_id=request_id,
+                    entry_point="online_api",
+                    method=method,
+                    route=route_label,
+                    status_code=status_code,
+                    status_class=status_class_for(status_code),
+                    latency_ms=round(elapsed * 1000.0, 3),
+                )
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+    monitoring = _get_monitoring(request)
+    if monitoring is not None:
+        errors = exc.errors()
+        if not errors:
+            monitoring.record_validation_error("body")
+        else:
+            for err in errors:
+                loc = err.get("loc") or ("body",)
+                label = ".".join(str(part) for part in loc if part != "body") or "body"
+                monitoring.record_validation_error(label)
+    return JSONResponse(status_code=422, content={"detail": jsonable_encoder(exc.errors())})
 
 
 def _get_predictor(request: Request) -> LaptopPricePredictor:
@@ -135,17 +277,82 @@ async def health(request: Request, response: Response) -> HealthResponse:
     return HealthResponse(status="ok" if loaded else "degraded", model_loaded=loaded)
 
 
+@app.get("/metrics", include_in_schema=False)
+async def prometheus_metrics(request: Request) -> Response:
+    """Expose Prometheus metrics for scraping."""
+    monitoring = _get_monitoring(request)
+    if monitoring is None:
+        return Response(content=b"", media_type=CONTENT_TYPE_LATEST)
+    monitoring.collect_system_metrics()
+    return Response(content=monitoring.metrics.render_prometheus(), media_type=CONTENT_TYPE_LATEST)
+
+
+@app.get("/api/v1/monitoring/summary", response_model=MonitoringSummaryResponse, tags=["Monitoring"])
+async def monitoring_summary(request: Request) -> MonitoringSummaryResponse:
+    """Return a concise JSON snapshot of operational, drift, and accuracy telemetry."""
+    monitoring = _get_monitoring(request)
+    if monitoring is None:
+        return MonitoringSummaryResponse(status="degraded", operational={"model_loaded": False})
+    monitoring.collect_system_metrics()
+    return MonitoringSummaryResponse(**monitoring.build_summary())
+
+
 @app.post("/api/v1/predictions", response_model=PredictionResponse, tags=["Predictions"])
-async def predict_price(payload: PredictionRequest, request: Request) -> PredictionResponse:
+async def predict_price(
+    payload: PredictionRequest,
+    request: Request,
+    response: Response,
+) -> PredictionResponse:
     """Predict laptop price and fair price range from structured taxonomy specs."""
     predictor = _get_predictor(request)
     gold_features = payload.to_gold_features()
-    result = await asyncio.to_thread(predictor.predict_one, gold_features)
-    return PredictionResponse(
-        predicted_price_vnd=_ceil_thousand(result["predicted_price_vnd"]),
-        fair_price_min_vnd=_ceil_thousand(result["fair_price_min_vnd"]),
-        fair_price_max_vnd=_ceil_thousand(result["fair_price_max_vnd"]),
+    t0 = time.perf_counter()
+    try:
+        result = await asyncio.to_thread(predictor.predict_one, gold_features)
+    except Exception:
+        monitoring = _get_monitoring(request)
+        if monitoring is not None:
+            monitoring.record_prediction_error(time.perf_counter() - t0)
+        raise
+    inference_seconds = time.perf_counter() - t0
+
+    output = {
+        "predicted_price_vnd": _ceil_thousand(result["predicted_price_vnd"]),
+        "fair_price_min_vnd": _ceil_thousand(result["fair_price_min_vnd"]),
+        "fair_price_max_vnd": _ceil_thousand(result["fair_price_max_vnd"]),
+    }
+    prediction_id = f"pred_{uuid.uuid4().hex[:12]}"
+    response.headers["X-Prediction-ID"] = prediction_id
+
+    monitoring = _get_monitoring(request)
+    if monitoring is not None:
+        monitoring.record_prediction(
+            prediction_id=prediction_id,
+            request_id=getattr(request.state, "request_id", None),
+            raw_input=payload.model_dump(mode="json"),
+            gold_features=gold_features,
+            prediction_output=output,
+            inference_seconds=inference_seconds,
+        )
+
+    return PredictionResponse(**output)
+
+
+@app.post("/api/v1/feedback", response_model=PredictionFeedbackResponse, tags=["Monitoring"])
+async def submit_feedback(payload: PredictionFeedbackRequest, request: Request) -> PredictionFeedbackResponse:
+    """Record delayed ground-truth price for a prior prediction and update rolling accuracy."""
+    monitoring = _get_monitoring(request)
+    if monitoring is None:
+        raise HTTPException(status_code=503, detail="Monitoring state is not initialized.")
+    result = monitoring.record_feedback(
+        prediction_id=payload.prediction_id,
+        actual_price_vnd=payload.actual_price_vnd,
+        notes=payload.notes,
+        request_id=getattr(request.state, "request_id", None),
     )
+    if result is None:
+        raise HTTPException(status_code=404, detail=f"Prediction ID '{payload.prediction_id}' not found.")
+    return PredictionFeedbackResponse(**result)
 
 
 @app.get("/api/v1/metadata", response_model=MetadataResponse, tags=["Metadata"])
