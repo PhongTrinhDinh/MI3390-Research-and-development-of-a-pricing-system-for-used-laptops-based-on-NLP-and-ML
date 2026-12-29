@@ -25,9 +25,14 @@ import type {
 import {
   buildPredictionPayload,
   buildSpecChips,
+  evaluateFormWarnings,
+  getCpuGenBounds,
   getCpuGroups,
   getGpuGroups,
+  getRamOptions,
   getSeriesOptions,
+  isHddSupported,
+  isTouchSupported,
   reconcileBrandChange,
   reconcileCpuChange,
   resolveCpuGenState,
@@ -63,9 +68,28 @@ export function useValuation() {
   });
 
   const cpuGenMeta = computed(() =>
-    resolveCpuGenState(taxonomy.value, form.cpu_tier, form.cpu_gen, false),
+    resolveCpuGenState(
+      taxonomy.value,
+      form.cpu_tier,
+      form.cpu_gen,
+      false,
+      form.brand,
+    ),
   );
   const isCpuGenLocked = computed(() => cpuGenMeta.value.isLocked);
+  const cpuGenBounds = computed(() =>
+    getCpuGenBounds(taxonomy.value, form.brand, form.cpu_tier),
+  );
+  const ramOptions = computed(() =>
+    getRamOptions(taxonomy.value, form.brand, form.cpu_tier),
+  );
+  const isTouchLocked = computed(() => !isTouchSupported(form.brand));
+  const isHddLocked = computed(
+    () => !isHddSupported(taxonomy.value, form.cpu_tier),
+  );
+  const formWarnings = computed(() =>
+    evaluateFormWarnings(form, taxonomy.value),
+  );
 
   const parsedAskingPrice = computed(() =>
     parseAskingPriceInput(form.askingPriceInput),
@@ -174,9 +198,11 @@ export function useValuation() {
       return;
     }
     clearPresetAndErrors();
-    const defaultGen = cpuGenMeta.value.meta?.default_gen ?? 12;
+    const bounds = cpuGenBounds.value;
+    const defaultGen =
+      bounds.max === 10 ? 10 : (cpuGenMeta.value.meta?.default_gen ?? 12);
     const base = Number.isFinite(nextGen) ? Math.round(nextGen) : defaultGen;
-    form.cpu_gen = Math.min(16, Math.max(1, base));
+    form.cpu_gen = Math.min(bounds.max, Math.max(bounds.min, base));
   }
 
   function selectGpu(nextGpu: string): void {
@@ -208,6 +234,9 @@ export function useValuation() {
   }
 
   function toggleCondition(key: ConditionToggleKey): void {
+    if (key === "is_touch" && isTouchLocked.value) {
+      return;
+    }
     clearPresetAndErrors();
     form[key] = !form[key];
   }
@@ -223,6 +252,9 @@ export function useValuation() {
   }
 
   function selectHdd(nextHdd: HddCapacityGb): void {
+    if (isHddLocked.value) {
+      return;
+    }
     clearPresetAndErrors();
     form.hdd_gb = nextHdd;
   }
@@ -248,6 +280,7 @@ export function useValuation() {
       hardwareAndCondition.cpu_tier,
       hardwareAndCondition.cpu_gen,
       false,
+      hardwareAndCondition.brand,
     );
 
     Object.assign(form, {
@@ -331,8 +364,13 @@ export function useValuation() {
     hasBrandSeries,
     cpuGroups,
     gpuGroups,
+    ramOptions,
+    cpuGenBounds,
     isGpuLocked,
     isCpuGenLocked,
+    isTouchLocked,
+    isHddLocked,
+    formWarnings,
     parsedAskingPrice,
     isDirtySinceSubmit,
     submittedDealAssessment,

@@ -7,9 +7,14 @@ import {
 import {
   buildPredictionPayload,
   buildSpecChips,
+  evaluateFormWarnings,
+  getCpuGenBounds,
   getCpuOptions,
   getFlatGpuOptions,
+  getRamOptions,
   getSeriesOptions,
+  isHddSupported,
+  isTouchSupported,
   reconcileBrandChange,
   reconcileCpuChange,
   resolveCpuGenState,
@@ -196,5 +201,119 @@ describe("Hardware Compatibility & Cascading Rules", () => {
       expect(validCpus).toContain(preset.values.cpu_tier);
       expect(validGpus).toContain(preset.values.gpu_chip);
     }
+  });
+
+  it("filters integrated GPUs by CPU vendor, scopes 18/36GB RAM to Apple M3+, caps Intel Mac to Gen 10, and reconciles preset switches", () => {
+    const intelGpus = getFlatGpuOptions(FALLBACK_TAXONOMY, "Lenovo", "Core i5");
+    expect(intelGpus).not.toContain("AMD Radeon Graphics");
+    expect(intelGpus).not.toContain("Qualcomm Adreno");
+    expect(intelGpus).toContain("Intel Iris Xe Graphics");
+
+    const amdGpus = getFlatGpuOptions(FALLBACK_TAXONOMY, "ASUS", "Ryzen 5");
+    expect(amdGpus).toContain("AMD Radeon Graphics");
+    expect(amdGpus).not.toContain("Intel Iris Xe Graphics");
+    expect(amdGpus).not.toContain("Intel Arc Graphics");
+
+    const qualcommGpus = getFlatGpuOptions(
+      FALLBACK_TAXONOMY,
+      "Dell",
+      "Snapdragon X Elite",
+    );
+    expect(qualcommGpus).toEqual(["Qualcomm Adreno"]);
+
+    expect(getRamOptions(FALLBACK_TAXONOMY, "Lenovo", "Core i5")).not.toContain(18);
+    expect(getRamOptions(FALLBACK_TAXONOMY, "Apple", "Apple M3 Pro")).toContain(18);
+    expect(isTouchSupported("Apple")).toBe(false);
+    expect(isTouchSupported("Lenovo")).toBe(true);
+    expect(isHddSupported(FALLBACK_TAXONOMY, "Apple M3 Pro")).toBe(false);
+    expect(isHddSupported(FALLBACK_TAXONOMY, "Snapdragon X Elite")).toBe(false);
+    expect(isHddSupported(FALLBACK_TAXONOMY, "Core i5")).toBe(true);
+
+    const switchedFromMacPreset = reconcileBrandChange(
+      FALLBACK_TAXONOMY,
+      {
+        ...DEFAULT_FORM_STATE,
+        brand: "Apple",
+        series: "MacBook Pro",
+        cpu_tier: "Apple M3 Pro",
+        cpu_gen: 3,
+        gpu_chip: "Apple Silicon GPU",
+        ram_gb: 18,
+      },
+      "Lenovo",
+    );
+    expect(switchedFromMacPreset.ram_gb).toBe(16);
+
+    const switchedIntoApple = reconcileBrandChange(
+      FALLBACK_TAXONOMY,
+      {
+        ...DEFAULT_FORM_STATE,
+        brand: "Lenovo",
+        series: "ThinkPad",
+        cpu_tier: "Core i5",
+        cpu_gen: 12,
+        gpu_chip: "Intel Iris Xe Graphics",
+        is_touch: true,
+        hdd_gb: 500,
+      },
+      "Apple",
+    );
+    expect(switchedIntoApple.is_touch).toBe(false);
+    expect(switchedIntoApple.hdd_gb).toBe(0);
+
+    expect(getCpuGenBounds(FALLBACK_TAXONOMY, "Apple", "Core i7")).toEqual({
+      min: 1,
+      max: 10,
+    });
+    const intelMac = reconcileCpuChange(
+      FALLBACK_TAXONOMY,
+      {
+        brand: "Apple",
+        cpu_tier: "Apple M3",
+        cpu_gen: 3,
+        gpu_chip: "Apple Silicon GPU",
+        ram_gb: 16,
+        hdd_gb: 0,
+      },
+      "Core i7",
+    );
+    expect(intelMac.cpu_gen).toBe(10);
+  });
+
+  it("emits soft contradiction warnings for Like New + Repaired and Old CPU + Modern RTX", () => {
+    const condWarnings = evaluateFormWarnings(
+      { ...DEFAULT_FORM_STATE, is_like_new: true, is_repaired: true },
+      FALLBACK_TAXONOMY,
+    );
+    expect(condWarnings.map((w) => w.code)).toContain("S1_LIKE_NEW_AND_REPAIRED");
+
+    const eraWarnings = evaluateFormWarnings(
+      {
+        ...DEFAULT_FORM_STATE,
+        brand: "ASUS",
+        series: "TUF Gaming",
+        cpu_tier: "Core i5",
+        cpu_gen: 6,
+        gpu_chip: "NVIDIA GeForce RTX 4060",
+      },
+      FALLBACK_TAXONOMY,
+    );
+    expect(eraWarnings.map((w) => w.code)).toContain("S2_OLD_CPU_MODERN_RTX");
+
+    const airMismatch = evaluateFormWarnings(
+      {
+        ...DEFAULT_FORM_STATE,
+        brand: "Apple",
+        series: "MacBook Air",
+        cpu_tier: "Apple M3 Pro",
+        cpu_gen: 3,
+        gpu_chip: "Apple Silicon GPU",
+        ram_gb: 18,
+      },
+      FALLBACK_TAXONOMY,
+    );
+    expect(airMismatch.map((w) => w.code)).toContain("S5_SERIES_CHIP_TIER_MISMATCH");
+
+    expect(evaluateFormWarnings(DEFAULT_FORM_STATE, FALLBACK_TAXONOMY)).toEqual([]);
   });
 });

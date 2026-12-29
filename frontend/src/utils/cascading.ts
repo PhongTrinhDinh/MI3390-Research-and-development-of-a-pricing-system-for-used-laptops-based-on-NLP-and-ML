@@ -1,11 +1,17 @@
 import { CONDITION_TOGGLES, ORIGIN_OPTIONS, REGION_OPTIONS } from "@/constants/presets";
 import type {
   CpuTierOption,
+  HddCapacityGb,
   PredictionRequest,
   TaxonomyResponse,
   ValuationFormState,
 } from "@/types/api";
 import { formatCompactStorageGb } from "@/utils/formatters";
+
+export interface SoftWarningItem {
+  code: string;
+  message: string;
+}
 
 export interface SeriesSelectOption {
   label: string;
@@ -98,9 +104,32 @@ export function getGpuGroups(
     ];
   }
 
-  const integrated = taxonomy.integrated_gpus.filter(
-    (g) => g !== "Apple Silicon GPU",
-  );
+  const cpuBrand = taxonomy.cpu_tiers.find((t) => t.name === cpuTier)?.brand;
+  if (cpuBrand === "Qualcomm") {
+    const adreno = taxonomy.integrated_gpus.filter(
+      (g) => g === "Qualcomm Adreno",
+    );
+    return [
+      {
+        label: "Card tích hợp (Qualcomm)",
+        options: adreno.length > 0 ? adreno : ["Qualcomm Adreno"],
+      },
+    ];
+  }
+
+  const integrated = taxonomy.integrated_gpus.filter((g) => {
+    if (g === "Apple Silicon GPU" || g === "Qualcomm Adreno") {
+      return false;
+    }
+    const low = g.toLowerCase();
+    if (cpuBrand === "Intel") {
+      return low.includes("intel");
+    }
+    if (cpuBrand === "AMD") {
+      return low.includes("radeon");
+    }
+    return true;
+  });
   return [
     {
       label: "Card tích hợp (Integrated)",
@@ -111,6 +140,67 @@ export function getGpuGroups(
       options: [...taxonomy.dedicated_gpus],
     },
   ];
+}
+
+export function getRamOptions(
+  taxonomy: TaxonomyResponse,
+  _brand: string,
+  cpuTier: string,
+): number[] {
+  const isAppleM345ProMax = /^apple\s*m[345]\s+(pro|max)$/i.test(cpuTier);
+  const filtered = taxonomy.ram_options_gb.filter((gb) => {
+    if ((gb === 18 || gb === 36) && !isAppleM345ProMax) {
+      return false;
+    }
+    if ((cpuTier === "Apple M1" || cpuTier === "Apple A18 Pro") && gb > 16) {
+      return false;
+    }
+    if ((cpuTier === "Apple M2" || cpuTier === "Apple M3") && gb > 24) {
+      return false;
+    }
+    return true;
+  });
+  return filtered.length > 0 ? filtered : [...taxonomy.ram_options_gb];
+}
+
+export function isTouchSupported(brand: string): boolean {
+  return brand !== "Apple";
+}
+
+export function isHddSupported(
+  taxonomy: TaxonomyResponse,
+  cpuTier: string,
+): boolean {
+  const cpuBrand = taxonomy.cpu_tiers.find((t) => t.name === cpuTier)?.brand;
+  return cpuBrand !== "Apple" && cpuBrand !== "Qualcomm";
+}
+
+export function getCpuGenBounds(
+  taxonomy: TaxonomyResponse,
+  brand: string,
+  cpuTier: string,
+): { min: number; max: number } {
+  const cpuBrand = taxonomy.cpu_tiers.find((t) => t.name === cpuTier)?.brand;
+  if (brand === "Apple" && cpuBrand === "Intel" && /^core\s*i[3579]$/i.test(cpuTier)) {
+    return { min: 1, max: 10 };
+  }
+  return { min: 1, max: 16 };
+}
+
+function pickNearestValidRam(currentRam: number, validOptions: number[]): number {
+  if (validOptions.includes(currentRam)) {
+    return currentRam;
+  }
+  let best = validOptions[0] ?? currentRam;
+  let bestDist = Math.abs(best - currentRam);
+  for (const opt of validOptions) {
+    const dist = Math.abs(opt - currentRam);
+    if (dist < bestDist || (dist === bestDist && opt < best)) {
+      best = opt;
+      bestDist = dist;
+    }
+  }
+  return best;
 }
 
 export function getFlatGpuOptions(
@@ -151,6 +241,7 @@ export function resolveCpuGenState(
   cpuTier: string,
   currentGen: number | null | undefined,
   forceDefault = false,
+  brand?: string,
 ): { cpuGen: number; isLocked: boolean; meta: CpuTierOption | undefined } {
   const meta = taxonomy.cpu_tiers.find((t) => t.name === cpuTier);
   if (!meta) {
@@ -161,13 +252,18 @@ export function resolveCpuGenState(
     return { cpuGen: meta.locked_gen, isLocked: true, meta };
   }
 
-  const defaultGen = meta.default_gen;
+  const isIntelMac =
+    brand === "Apple" &&
+    meta.brand === "Intel" &&
+    /^core\s*i[3579]$/i.test(cpuTier);
+  const maxGen = isIntelMac ? 10 : 16;
+  const defaultGen = isIntelMac ? 10 : meta.default_gen;
   if (forceDefault || currentGen === null || currentGen === undefined) {
     return { cpuGen: defaultGen, isLocked: false, meta };
   }
 
   const genInt = Math.round(currentGen);
-  if (!Number.isFinite(genInt) || genInt < 1 || genInt > 16) {
+  if (!Number.isFinite(genInt) || genInt < 1 || genInt > maxGen) {
     return { cpuGen: defaultGen, isLocked: false, meta };
   }
 
@@ -179,12 +275,18 @@ export function reconcileBrandChange(
   current: Pick<
     ValuationFormState,
     "brand" | "series" | "cpu_tier" | "cpu_gen" | "gpu_chip"
-  >,
+  > &
+    Partial<
+      Pick<ValuationFormState, "ram_gb" | "hdd_gb" | "is_touch" | "resolution">
+    >,
   nextBrand: string,
 ): Pick<
   ValuationFormState,
   "brand" | "series" | "cpu_tier" | "cpu_gen" | "gpu_chip"
-> {
+> &
+  Partial<
+    Pick<ValuationFormState, "ram_gb" | "hdd_gb" | "is_touch" | "resolution">
+  > {
   const brandSeries = taxonomy.series_by_brand[nextBrand] ?? [];
   let nextSeries: string | null;
   if (brandSeries.length === 0) {
@@ -215,6 +317,7 @@ export function reconcileBrandChange(
     nextCpu,
     current.cpu_gen,
     !keepCpu,
+    nextBrand,
   );
 
   const validGpus = getFlatGpuOptions(taxonomy, nextBrand, nextCpu);
@@ -222,13 +325,40 @@ export function reconcileBrandChange(
     ? current.gpu_chip
     : defaultGpuForCpu(nextBrand, nextCpu, validGpus);
 
-  return {
+  const result: Pick<
+    ValuationFormState,
+    "brand" | "series" | "cpu_tier" | "cpu_gen" | "gpu_chip"
+  > &
+    Partial<
+      Pick<ValuationFormState, "ram_gb" | "hdd_gb" | "is_touch" | "resolution">
+    > = {
     brand: nextBrand,
     series: nextSeries,
     cpu_tier: nextCpu,
     cpu_gen: nextGen,
     gpu_chip: nextGpu,
   };
+
+  if (current.ram_gb !== undefined) {
+    result.ram_gb = pickNearestValidRam(
+      current.ram_gb,
+      getRamOptions(taxonomy, nextBrand, nextCpu),
+    );
+  }
+  if (current.is_touch !== undefined && !isTouchSupported(nextBrand)) {
+    result.is_touch = false;
+  }
+  if (current.hdd_gb !== undefined && !isHddSupported(taxonomy, nextCpu)) {
+    result.hdd_gb = 0 as HddCapacityGb;
+  }
+  if (current.resolution !== undefined) {
+    const validRes = taxonomy.resolutions.map((r) => r.name);
+    if (validRes.length > 0 && !validRes.includes(current.resolution)) {
+      result.resolution = validRes.includes("FHD") ? "FHD" : validRes[0];
+    }
+  }
+
+  return result;
 }
 
 export function reconcileCpuChange(
@@ -236,9 +366,11 @@ export function reconcileCpuChange(
   current: Pick<
     ValuationFormState,
     "brand" | "cpu_tier" | "cpu_gen" | "gpu_chip"
-  >,
+  > &
+    Partial<Pick<ValuationFormState, "ram_gb" | "hdd_gb">>,
   nextCpu: string,
-): Pick<ValuationFormState, "cpu_tier" | "cpu_gen" | "gpu_chip"> {
+): Pick<ValuationFormState, "cpu_tier" | "cpu_gen" | "gpu_chip"> &
+  Partial<Pick<ValuationFormState, "ram_gb" | "hdd_gb">> {
   const prevMeta = taxonomy.cpu_tiers.find((t) => t.name === current.cpu_tier);
   const nextMeta = taxonomy.cpu_tiers.find((t) => t.name === nextCpu);
   const shouldResetGen = Boolean(
@@ -251,17 +383,129 @@ export function reconcileCpuChange(
     nextCpu,
     current.cpu_gen,
     shouldResetGen,
+    current.brand,
   );
   const validGpus = getFlatGpuOptions(taxonomy, current.brand, nextCpu);
   const nextGpu = validGpus.includes(current.gpu_chip)
     ? current.gpu_chip
     : defaultGpuForCpu(current.brand, nextCpu, validGpus);
 
-  return {
+  const result: Pick<ValuationFormState, "cpu_tier" | "cpu_gen" | "gpu_chip"> &
+    Partial<Pick<ValuationFormState, "ram_gb" | "hdd_gb">> = {
     cpu_tier: nextCpu,
     cpu_gen: nextGen,
     gpu_chip: nextGpu,
   };
+
+  if (current.ram_gb !== undefined) {
+    result.ram_gb = pickNearestValidRam(
+      current.ram_gb,
+      getRamOptions(taxonomy, current.brand, nextCpu),
+    );
+  }
+  if (current.hdd_gb !== undefined && !isHddSupported(taxonomy, nextCpu)) {
+    result.hdd_gb = 0 as HddCapacityGb;
+  }
+
+  return result;
+}
+
+const THIN_SERIES_HINT = new Set([
+  "MacBook Air",
+  "MacBook Neo",
+  "Zenbook",
+  "XPS",
+  "Gram",
+  "Swift",
+  "Spectre",
+  "Dragonfly",
+  "MateBook",
+  "Surface Pro",
+  "Surface Laptop",
+]);
+
+export function evaluateFormWarnings(
+  form: ValuationFormState,
+  taxonomy: TaxonomyResponse,
+): SoftWarningItem[] {
+  const warnings: SoftWarningItem[] = [];
+  const cpuBrand = taxonomy.cpu_tiers.find((t) => t.name === form.cpu_tier)?.brand ?? "";
+  const cpuLow = form.cpu_tier.toLowerCase();
+  const gpuLow = form.gpu_chip.toLowerCase();
+  const { cpuGen: effGen } = resolveCpuGenState(
+    taxonomy,
+    form.cpu_tier,
+    form.cpu_gen,
+    false,
+    form.brand,
+  );
+
+  if (form.is_like_new && form.is_repaired) {
+    warnings.push({
+      code: "S1_LIKE_NEW_AND_REPAIRED",
+      message:
+        "Máy vừa đánh dấu 'Like New 99%' vừa đánh dấu 'Đã sửa chữa' — kết quả định giá có thể kém tin cậy.",
+    });
+  }
+
+  if (
+    gpuLow.includes("rtx") &&
+    ((cpuBrand === "Intel" && /^core\s*i[3579]$/.test(cpuLow) && effGen <= 7) ||
+      (cpuBrand === "AMD" && !cpuLow.includes("ai") && effGen <= 2))
+  ) {
+    warnings.push({
+      code: "S2_OLD_CPU_MODERN_RTX",
+      message: `CPU đời cũ ('${form.cpu_tier}' Gen ${effGen}) ít khi đi cùng card đồ họa '${form.gpu_chip}'.`,
+    });
+  }
+
+  if (
+    (form.gpu_chip === "Intel Iris Xe Graphics" &&
+      cpuBrand === "Intel" &&
+      /^core\s*i[3579]$/.test(cpuLow) &&
+      effGen < 11) ||
+    (form.gpu_chip === "Intel Arc Graphics" &&
+      cpuBrand === "Intel" &&
+      /^core\s*i[3579]$/.test(cpuLow))
+  ) {
+    warnings.push({
+      code: "S3_IGPU_CPU_GEN_MISMATCH",
+      message: `Card tích hợp '${form.gpu_chip}' thường không đi kèm '${form.cpu_tier}' Gen ${effGen}.`,
+    });
+  }
+
+  const isFlagshipRtx =
+    form.gpu_chip === "NVIDIA GeForce RTX 4080" ||
+    form.gpu_chip === "NVIDIA GeForce RTX 4090";
+  const isThinFormFactor =
+    form.screen_size_inch < 14.0 ||
+    (form.series !== null && THIN_SERIES_HINT.has(form.series));
+  const isModernSsdEra =
+    (cpuBrand === "Intel" && (effGen >= 13 || cpuLow.includes("ultra"))) ||
+    (cpuBrand === "AMD" && effGen >= 7);
+
+  if ((isFlagshipRtx && isThinFormFactor) || (isModernSsdEra && form.hdd_gb > 0)) {
+    warnings.push({
+      code: "S4_FORM_FACTOR_HDD_OR_TGP_MISMATCH",
+      message:
+        isModernSsdEra && form.hdd_gb > 0
+          ? "Laptop đời mới hiếm khi còn sử dụng ổ cứng cơ HDD."
+          : `Máy mỏng nhẹ hoặc màn hình nhỏ (<14") hiếm khi trang bị '${form.gpu_chip}'.`,
+    });
+  }
+
+  if (
+    (form.series === "MacBook Air" &&
+      (cpuLow.includes("pro") || cpuLow.includes("max"))) ||
+    (form.series === "MacBook Neo" && form.cpu_tier !== "Apple A18 Pro")
+  ) {
+    warnings.push({
+      code: "S5_SERIES_CHIP_TIER_MISMATCH",
+      message: `Dòng '${form.series}' không có phiên bản cấu hình tiêu chuẩn dùng chip '${form.cpu_tier}'.`,
+    });
+  }
+
+  return warnings;
 }
 
 export function buildPredictionPayload(
@@ -273,6 +517,7 @@ export function buildPredictionPayload(
     form.cpu_tier,
     form.cpu_gen,
     false,
+    form.brand,
   );
   const clampedScreen = Math.min(
     18.5,
@@ -310,6 +555,7 @@ export function buildSpecChips(
     form.cpu_tier,
     form.cpu_gen,
     false,
+    form.brand,
   );
   const cpuLabel = isLocked ? form.cpu_tier : `${form.cpu_tier} Gen ${cpuGen}`;
   const modelChip = form.series ? `${form.brand} ${form.series}` : form.brand;
