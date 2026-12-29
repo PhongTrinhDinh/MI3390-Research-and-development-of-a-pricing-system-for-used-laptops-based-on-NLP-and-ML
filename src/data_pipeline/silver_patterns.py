@@ -136,10 +136,26 @@ AMD_MODEL_PATTERN = w(
     r"(?:amd\s*)?(ryzen\s*[3579](?:\s*pro)?(?:\s*\d{4}(?:hx|hs|h|u|ge|g|x3d|x)?)?|r[3579][-\s]?\d{4}(?:hx|hs|h|u|ge|g|x3d|x)?)"
 )
 
-# Apple Silicon: M1..M9 (Pro/Max/Ultra) — loại trừ Intel Core m5-6y54 và SSD M.2
+# Apple Silicon: M1..M9 (Pro/Max/Ultra) — loại trừ Intel Core m5-6y54 và SSD/ổ M.2
 APPLE_M_PATTERN = (
-    r"(?<!core )(?<!ssd )(?<!nvme )(?<!khe )(?<!slot )"
-    + w(r"(m[1-9](?:\s*(?:pro|max|ultra))?)(?!-\d)(?![\s-]*(?:nvme|sata|ssd|pcie|2280|2242|2230|\.2|trống|slot))")
+    r"(?<!core )(?<!ssd )(?<!nvme )(?<!khe )(?<!slot )(?<!chuẩn )(?<!ổ )(?<!cổng )(?<!sata )"
+    + w(
+        r"(m[1-9](?:\s*(?:pro|max|ultra))?)"
+        r"(?!-\d)"
+        r"(?![\s-]*(?:nvme|sata|ssd|pcie|2280|2242|2230|\.2|trống|slot))"
+        r"(?:(?<=air m[1-9])|(?<=pro m[1-9])|(?<=mac m[1-9])|(?<=ook m[1-9])|(?<=pro)|(?<=max)|(?<=ultra)|(?![\s-]*(?:(?:128|256|512|1000|1024)\s*gb|[124]\s*tb)))"
+    )
+)
+
+# ----------------- Explicit RAM in Title & Non-Sale Listings -----------------
+RAM_EXPLICIT_TITLE_PATTERN = w(
+    r"ram\s*[:\-]?\s*(\d{1,3})\s*gb|"
+    r"(\d{1,3})\s*gb\s*ram|"
+    r"(\d{1,2})\s*gb\s*/\s*(?:(?:128|256|512|1000|1024|2048)(?:\s*gb)?|[124]\s*tb)"
+)
+
+NON_SALE_OR_BROKEN_PATTERN = w(
+    r"bán\s*xác|xác\s*máy|xác\s*laptop|cho\s*thuê\s*laptop|trả\s*góp\s*đưa\s*trước|đưa\s*trước\s*\d+"
 )
 
 # ----------------- GPU Patterns -----------------

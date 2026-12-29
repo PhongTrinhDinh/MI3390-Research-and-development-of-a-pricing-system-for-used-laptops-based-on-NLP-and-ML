@@ -61,6 +61,8 @@ from src.data_pipeline.silver_patterns import (
     REPAIR_FIXED_PATTERN,
     YEAR_PRODUCTION_PATTERN,
     BUNDLES_PATTERN,
+    RAM_EXPLICIT_TITLE_PATTERN,
+    NON_SALE_OR_BROKEN_PATTERN,
 )
 
 logger = get_logger(__name__, log_file="logs/etl_pipeline/silver.log")
@@ -249,8 +251,10 @@ def process_silver_layer(spark: SparkSession = None):
         intel_u = extract_pref(title_c, desc_c, INTEL_ULTRA_PATTERN, 0)
         amd_m = extract_pref(title_c, desc_c, AMD_MODEL_PATTERN, 1)
         apple_m = extract_pref(title_c, desc_c, APPLE_M_PATTERN, 1)
+        non_apple_m_ignored = apple_m.isNotNull() & (~brand_final.isin(["apple", "unknown"]))
+        apple_m_valid = when(brand_final.isin(["apple", "unknown"]), apple_m).otherwise(lit(None))
 
-        cpu_model_raw = coalesce(intel_m, intel_u, amd_m, apple_m)
+        cpu_model_raw = coalesce(intel_m, intel_u, amd_m, apple_m_valid)
         # Chuẩn hóa format CPU Model:
         # Intel: i5 1135g7 / i5-1135g7 -> i5-1135g7
         # AMD: r5-5600h / r5 5600h -> ryzen 5 5600h
@@ -361,16 +365,29 @@ def process_silver_layer(spark: SparkSession = None):
 
         gpu_vram_val = resolve_gpu_vram_udf(gpu_model_val)
 
-        # 4.4. RAM: Lọc tập giá trị hợp lệ loại trừ nhiễu 1, 3, 7, 10 GB
+        # 4.4. RAM: Ưu tiên tường minh trên Title, phát hiện lệch với dropdown Chợ Tốt
+        valid_ram_values = [4.0, 8.0, 12.0, 16.0, 24.0, 32.0, 48.0, 64.0, 128.0]
         ram_str_col = regexp_extract(lower(coalesce(col("raw_ram"), lit(""))), r"(\d+)\s*gb", 1)
+        ram_param_num = _safe_cast_float(ram_str_col).cast("double")
+        ram_param_valid = when(ram_param_num.isin(valid_ram_values), ram_param_num).otherwise(lit(None))
+
+        ram_title_explicit_str = coalesce(
+            extract_safe(title_c, RAM_EXPLICIT_TITLE_PATTERN, 1),
+            extract_safe(title_c, RAM_EXPLICIT_TITLE_PATTERN, 2),
+            extract_safe(title_c, RAM_EXPLICIT_TITLE_PATTERN, 3),
+        )
+        ram_title_explicit_num = _safe_cast_float(ram_title_explicit_str).cast("double")
+        ram_title_valid = when(ram_title_explicit_num.isin(valid_ram_values), ram_title_explicit_num).otherwise(lit(None))
+        ram_param_mismatch_cond = (
+            ram_param_valid.isNotNull()
+            & ram_title_valid.isNotNull()
+            & (ram_param_valid != ram_title_valid)
+        )
+
         ram_str_text = regexp_extract(title_c, r"\b(\d{1,2})\s*gb\b", 1)
-        ram_str = when(ram_str_col != "", ram_str_col).when(ram_str_text != "", ram_str_text).otherwise(lit(None))
-        ram_raw_num = _safe_cast_float(ram_str).cast("double")
-        # Tập hợp RAM chuẩn thị trường
-        ram_gb_val = when(
-            ram_raw_num.isin([4.0, 8.0, 12.0, 16.0, 24.0, 32.0, 48.0, 64.0, 128.0]),
-            ram_raw_num
-        ).otherwise(lit(None))
+        ram_text_num = _safe_cast_float(ram_str_text).cast("double")
+        ram_text_valid = when(ram_text_num.isin(valid_ram_values), ram_text_num).otherwise(lit(None))
+        ram_gb_val = coalesce(ram_title_valid, ram_param_valid, ram_text_valid)
 
         # 4.5. Storage: Tách ssd_gb và hdd_gb, gắn cờ has_dual_drive
         ssd_tb_text = _safe_cast_float(regexp_extract(title_c, r"(\d+(?:\.\d+)?)\s*tb\s*(?:ssd|nvme)", 1)) * 1024.0
@@ -432,23 +449,29 @@ def process_silver_layer(spark: SparkSession = None):
             lit("unknown")
         )
 
-        # 4.7. Touch Sensitive (Chuyển thành phân loại 3 trạng thái: touch, no_touch, unknown)
-        touch_pos = extract_pref(title_c, desc_c, TOUCH_POS_PATTERN, 0)
-        touch_neg = extract_pref(title_c, desc_c, TOUCH_NEG_PATTERN, 0)
+        # 4.7. Touch Sensitive (Chuyển thành phân loại 3 trạng thái & chặn dương tính giả trên Apple)
+        touch_pos_title = extract_safe(title_c, TOUCH_POS_PATTERN, 0)
+        touch_neg_title = extract_safe(title_c, TOUCH_NEG_PATTERN, 0)
+        touch_pos_desc = extract_safe(desc_c, TOUCH_POS_PATTERN, 0)
+        touch_neg_desc = extract_safe(desc_c, TOUCH_NEG_PATTERN, 0)
+        touch_pos = coalesce(touch_pos_title, touch_pos_desc)
+        touch_neg = coalesce(touch_neg_title, touch_neg_desc)
+        apple_touch_ignored_cond = (brand_final == "apple") & touch_pos.isNotNull()
+        touch_pos_neg_conflict_cond = (brand_final != "apple") & touch_pos.isNotNull() & touch_neg.isNotNull()
         touch_sensitive_val = (
-            when(touch_pos.isNotNull(), lit("touch"))
-            .when(touch_neg.isNotNull(), lit("no_touch"))
+            when(brand_final == "apple", lit("no_touch"))
+            .when(touch_pos_title.isNotNull(), lit("touch"))
+            .when(touch_neg_title.isNotNull(), lit("no_touch"))
+            .when(touch_pos_desc.isNotNull() & touch_neg_desc.isNull(), lit("touch"))
+            .when(touch_neg_desc.isNotNull() & touch_pos_desc.isNull(), lit("no_touch"))
             .otherwise(lit("unknown"))
         )
 
-        # 4.8. Condition, Origin, Warranty, Bundle, Repair
+        # 4.8. Condition, Origin, Warranty, Bundle, Repair & Contradiction Audit
         like_new_raw = extract_pref(title_c, desc_c, LIKE_NEW_PATTERN, 0)
         new_seal_raw = extract_pref(title_c, desc_c, NEW_SEAL_PATTERN, 0)
         cond_pct_raw = extract_pref(title_c, desc_c, CONDITION_PCT_PATTERN, 1).cast("integer")
-        is_like_new_val = when(
-            like_new_raw.isNotNull() | new_seal_raw.isNotNull() | (cond_pct_raw >= 98),
-            1
-        ).otherwise(0)
+        raw_like_new_cond = like_new_raw.isNotNull() | new_seal_raw.isNotNull() | (cond_pct_raw >= 98)
 
         origin_country_raw = extract_pref(title_c, desc_c, ORIGIN_COUNTRY_PATTERN, 1)
         origin_raw = extract_pref(title_c, desc_c, ORIGIN_TYPE_PATTERN, 1)
@@ -464,6 +487,7 @@ def process_silver_layer(spark: SparkSession = None):
         w_y = extract_pref(title_c, desc_c, WARRANTY_YEARS_PATTERN, 1).cast("integer")
         w_exp = extract_pref(title_c, desc_c, WARRANTY_EXPIRED_PATTERN, 0)
         w_type_raw = extract_pref(title_c, desc_c, WARRANTY_TYPE_PATTERN, 1)
+        warranty_conflict_cond = w_exp.isNotNull() & ((w_m.isNotNull() & (w_m > 0)) | (w_y.isNotNull() & (w_y > 0)))
         has_warranty_val = (
             when(w_exp.isNotNull(), 0)
             .when((w_m.isNotNull()) & (w_m > 0), 1)
@@ -475,8 +499,30 @@ def process_silver_layer(spark: SparkSession = None):
         )
 
         is_upgraded_val = when(extract_pref(title_c, desc_c, UPGRADE_PATTERN, 0).isNotNull(), 1).otherwise(0)
+        rep_orig = extract_pref(title_c, desc_c, REPAIR_ORIGINAL_PATTERN, 0)
         rep_fixed = extract_pref(title_c, desc_c, REPAIR_FIXED_PATTERN, 0)
         is_repaired_val = when(rep_fixed.isNotNull(), 1).otherwise(0)
+        cond_like_new_repaired_cond = raw_like_new_cond & (is_repaired_val == 1)
+        cond_zin_repaired_cond = rep_orig.isNotNull() & (is_repaired_val == 1)
+        is_like_new_val = when(raw_like_new_cond & (is_repaired_val == 0), 1).otherwise(0)
+
+        apple_incompatible_cpu_gpu_cond = (brand_final == "apple") & (
+            cpu_vendor_val.isin(["amd", "qualcomm"]) | gpu_disc.isNotNull()
+        )
+        non_sale_or_broken_cond = title_c.rlike(NON_SALE_OR_BROKEN_PATTERN) | desc_c.rlike(NON_SALE_OR_BROKEN_PATTERN)
+        contradiction_flags_val = concat_ws(
+            ",",
+            when(non_apple_m_ignored, lit("non_apple_m_token_ignored")),
+            when(apple_incompatible_cpu_gpu_cond, lit("apple_incompatible_cpu_gpu")),
+            when(ram_param_mismatch_cond, lit("ram_param_mismatch")),
+            when(touch_pos_neg_conflict_cond, lit("touch_pos_neg_conflict")),
+            when(apple_touch_ignored_cond, lit("apple_touch_ignored")),
+            when(cond_like_new_repaired_cond, lit("condition_like_new_repaired")),
+            when(cond_zin_repaired_cond, lit("condition_zin_repaired_conflict")),
+            when(warranty_conflict_cond, lit("warranty_expired_months_conflict")),
+            when(non_sale_or_broken_cond, lit("non_sale_or_broken_listing")),
+        )
+        is_severe_conflict_val = when(non_sale_or_broken_cond | apple_incompatible_cpu_gpu_cond, 1).otherwise(0)
 
         year_prod_raw = extract_pref(title_c, desc_c, YEAR_PRODUCTION_PATTERN, 1).cast("integer")
         curr_yr = 2026
@@ -535,7 +581,9 @@ def process_silver_layer(spark: SparkSession = None):
             .withColumn("is_repaired", is_repaired_val) \
             .withColumn("year_production", year_production_val) \
             .withColumn("has_bundle", has_bundle_val) \
-            .withColumn("region_group", region_group_val)
+            .withColumn("region_group", region_group_val) \
+            .withColumn("contradiction_flags", contradiction_flags_val) \
+            .withColumn("is_severe_conflict", is_severe_conflict_val)
 
         # 6. Loại bỏ các cột văn bản gốc, trung gian, trùng lặp và các biến missing cực đoan (>95%)
         cols_to_drop = [
