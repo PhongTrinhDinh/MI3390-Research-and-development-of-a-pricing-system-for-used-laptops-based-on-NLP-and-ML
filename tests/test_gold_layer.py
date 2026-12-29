@@ -225,3 +225,89 @@ def test_hardware_extraction_and_gift_flags_regex():
     assert bool(gift_charger_re.search(text2)) is True
     assert bool(gift_mouse_re.search(text2)) is False
 
+
+def test_build_gold_clean_filter_includes_contextual_rules_when_columns_present(mock_spark_environment):
+    from pyspark.sql.functions import col as spark_col, lit as spark_lit
+    from src.data_pipeline.gold_layer import build_gold_clean_filter
+
+    with (
+        patch("src.data_pipeline.gold_layer.col", wraps=spark_col) as mock_col,
+        patch("src.data_pipeline.gold_layer.lit", wraps=spark_lit),
+    ):
+        expr_minimal = build_gold_clean_filter(["post_id", "target_price"])
+        assert expr_minimal is not None
+        minimal_cols = [c.args[0] for c in mock_col.call_args_list]
+        assert "target_price" in minimal_cols
+        assert "is_severe_conflict" not in minimal_cols
+
+        mock_col.reset_mock()
+        expr_full = build_gold_clean_filter([
+            "post_id",
+            "target_price",
+            "device_category",
+            "canonical_brand",
+            "cpu_vendor",
+            "cpu_family",
+            "gpu_family",
+            "gpu_tier",
+            "ram_gb",
+            "ssd_gb",
+            "is_severe_conflict",
+        ])
+        assert expr_full is not None
+        full_cols = {c.args[0] for c in mock_col.call_args_list}
+        for required in ("target_price", "is_severe_conflict", "device_category", "canonical_brand", "cpu_family", "gpu_family", "gpu_tier", "ram_gb", "ssd_gb"):
+            assert required in full_cols
+
+
+def test_process_gold_layer_writes_quarantine_only_when_configured(mock_spark_environment, tmp_path, monkeypatch):
+    gold_dir = tmp_path / "gold"
+    quarantine_dir = tmp_path / "quarantine"
+    monkeypatch.setenv("DATALAKE_GOLD_DIR", str(gold_dir))
+    monkeypatch.setenv("DATALAKE_QUARANTINE_DIR", str(quarantine_dir))
+
+    mock_spark = MagicMock(name="SparkSession")
+    mock_df_silver = MagicMock(name="DataFrameSilver")
+    mock_df_clean = MagicMock(name="DataFrameClean")
+    mock_df_quarantine = MagicMock(name="DataFrameQuarantine")
+    mock_writer = MagicMock(name="DataFrameWriter")
+    mock_q_writer = MagicMock(name="QuarantineWriter")
+
+    mock_spark.read.parquet.return_value = mock_df_silver
+    mock_df_silver.columns = [
+        "post_id",
+        "target_price",
+        "device_category",
+        "canonical_brand",
+        "cpu_vendor",
+        "cpu_family",
+        "gpu_family",
+        "gpu_tier",
+        "ram_gb",
+        "ssd_gb",
+        "is_severe_conflict",
+        "contradiction_flags",
+    ]
+    mock_df_silver.filter.side_effect = [mock_df_clean, mock_df_quarantine]
+
+    mock_df_clean.withColumn.return_value = mock_df_clean
+    mock_df_clean.drop.return_value = mock_df_clean
+    mock_df_clean.fillna.return_value = mock_df_clean
+    mock_df_clean.columns = list(mock_df_silver.columns)
+    mock_df_clean.select.return_value = mock_df_clean
+    mock_df_clean.write.format.return_value = mock_writer
+    mock_writer.option.return_value = mock_writer
+    mock_writer.mode.return_value = mock_writer
+
+    mock_df_quarantine.write.format.return_value = mock_q_writer
+    mock_q_writer.option.return_value = mock_q_writer
+    mock_q_writer.mode.return_value = mock_q_writer
+
+    with patch("src.data_pipeline.gold_layer.get_spark_session", return_value=mock_spark):
+        process_gold_layer()
+
+    assert mock_df_silver.filter.call_count == 2
+    mock_writer.save.assert_called_once_with(str(gold_dir))
+    mock_q_writer.save.assert_called_once_with(str(quarantine_dir))
+    mock_spark.stop.assert_called_once()
+

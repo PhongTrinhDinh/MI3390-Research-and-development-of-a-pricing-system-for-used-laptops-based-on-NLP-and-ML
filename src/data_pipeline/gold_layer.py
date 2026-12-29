@@ -1,7 +1,14 @@
 import os
+from collections.abc import Sequence
+
 from src.utils.logger import get_logger
 from src.utils.spark_utils import get_spark_session
-from pyspark.sql import SparkSession
+from src.validation.input_consistency import (
+    HIGH_END_GPU_TIERS,
+    NON_LAPTOP_CATEGORIES,
+    PRICE_SPEC_FLOORS_VND,
+)
+from pyspark.sql import Column, SparkSession
 from pyspark.sql.functions import (
     col,
     lit,
@@ -19,7 +26,89 @@ def _safe_cast_float(str_col):
     """Ép kiểu chuỗi sang float an toàn, trả về NULL nếu chuỗi rỗng hoặc NULL."""
     return when((str_col.isNotNull()) & (trim(str_col) != ""), str_col.cast("float")).otherwise(lit(None))
 
-def process_gold_layer(spark: SparkSession = None):
+def build_gold_clean_filter(available_cols: Sequence[str]) -> Column:
+    """Build a single Spark Column predicate enforcing price bounds, laptop scope, and consistency."""
+    col_set = (
+        set(available_cols)
+        if isinstance(available_cols, (list, tuple, set, frozenset))
+        else set()
+    )
+
+    expr = (
+        col("target_price").isNotNull()
+        & (col("target_price") >= 500000.0)
+        & (col("target_price") <= 200000000.0)
+    )
+
+    if "device_category" in col_set:
+        expr = expr & (
+            col("device_category").isNull()
+            | (~col("device_category").isin(sorted(NON_LAPTOP_CATEGORIES)))
+        )
+
+    if "is_severe_conflict" in col_set:
+        expr = expr & (
+            col("is_severe_conflict").isNull() | (col("is_severe_conflict") == 0)
+        )
+
+    has_brand = "canonical_brand" in col_set
+    has_cpu_family = "cpu_family" in col_set
+    has_cpu_vendor = "cpu_vendor" in col_set
+    has_gpu_family = "gpu_family" in col_set
+    has_gpu_tier = "gpu_tier" in col_set
+
+    if has_brand and (has_cpu_family or has_cpu_vendor or has_gpu_family):
+        brand_c = coalesce(col("canonical_brand"), lit("unknown"))
+        invalid_clauses = []
+        if has_cpu_family:
+            invalid_clauses.append((~brand_c.isin(["Apple", "unknown"])) & (col("cpu_family") == "apple-m"))
+        if has_gpu_family:
+            invalid_clauses.append((~brand_c.isin(["Apple", "unknown"])) & (col("gpu_family") == "apple_integrated"))
+            invalid_clauses.append((brand_c == "Apple") & col("gpu_family").isin(["rtx", "gtx"]))
+        if has_cpu_vendor:
+            invalid_clauses.append((brand_c == "Apple") & (col("cpu_vendor") == "amd"))
+        for clause in invalid_clauses:
+            expr = expr & (~clause)
+
+    if has_gpu_tier:
+        gpu_tier_c = coalesce(col("gpu_tier"), lit("unknown"))
+        expr = expr & (
+            (~gpu_tier_c.isin(sorted(HIGH_END_GPU_TIERS)))
+            | (col("target_price") >= PRICE_SPEC_FLOORS_VND["high_end_dgpu_or_m3_plus"])
+        )
+
+    if has_gpu_family or has_cpu_family:
+        mid_high_clauses = []
+        if has_gpu_family:
+            mid_high_clauses.append(coalesce(col("gpu_family"), lit("unknown")) == "rtx")
+        if has_cpu_family:
+            mid_high_clauses.append(coalesce(col("cpu_family"), lit("unknown")).isin(["apple-m", "core-ultra"]))
+        is_mid_high = mid_high_clauses[0]
+        for clause in mid_high_clauses[1:]:
+            is_mid_high = is_mid_high | clause
+        expr = expr & (
+            (~is_mid_high)
+            | (col("target_price") >= PRICE_SPEC_FLOORS_VND["rtx_or_apple_m_or_ultra"])
+        )
+
+    if "ram_gb" in col_set or "ssd_gb" in col_set:
+        storage_ram_clauses = []
+        if "ram_gb" in col_set:
+            storage_ram_clauses.append(coalesce(col("ram_gb"), lit(0.0)) >= 32.0)
+        if "ssd_gb" in col_set:
+            storage_ram_clauses.append(coalesce(col("ssd_gb"), lit(0.0)) >= 1024.0)
+        is_high_spec = storage_ram_clauses[0]
+        for clause in storage_ram_clauses[1:]:
+            is_high_spec = is_high_spec | clause
+        expr = expr & (
+            (~is_high_spec)
+            | (col("target_price") >= PRICE_SPEC_FLOORS_VND["high_ram_or_1tb_ssd"])
+        )
+
+    return expr
+
+
+def process_gold_layer(spark: SparkSession = None, quarantine_dir: str | None = None):
     is_owner = False
     if spark is None:
         spark = get_spark_session("GoldLayer_FeatureEngineering")
@@ -27,6 +116,7 @@ def process_gold_layer(spark: SparkSession = None):
 
     silver_dir = os.getenv("DATALAKE_SILVER_DIR", "./data/processed/silver_layer")
     gold_dir = os.getenv("DATALAKE_GOLD_DIR", "./data/features/gold_layer")
+    resolved_quarantine_dir = quarantine_dir if quarantine_dir is not None else os.getenv("DATALAKE_QUARANTINE_DIR")
 
     logger.info(f"Reading data from Silver layer: {silver_dir}")
 
@@ -34,14 +124,18 @@ def process_gold_layer(spark: SparkSession = None):
         df_silver = spark.read.parquet(silver_dir)
 
         
-        # 1. Lọc bỏ Outliers & Dữ liệu rác của Biến mục tiêu (target_price)
-        '''Trên Chợ Tốt có rất nhiều tin đăng giá ảo: 0đ, 1.000đ (thương lượng), hoặc 999 triệu.
-        Lọc trong khoảng giá thực tế cho laptop: từ 500.000 VNĐ đến 200.000.000 VNĐ.'''
-        df_filtered = df_silver.filter(
-            col("target_price").isNotNull()
-            & (col("target_price") >= 500000.0)
-            & (col("target_price") <= 200000000.0)
-        )
+        # 1. Lọc bỏ Outliers giá, máy không phải laptop, mâu thuẫn nghiêm trọng & bất hợp lý cấu hình–giá
+        clean_filter = build_gold_clean_filter(df_silver.columns)
+        df_filtered = df_silver.filter(clean_filter)
+
+        if resolved_quarantine_dir:
+            df_quarantine = df_silver.filter(~clean_filter)
+            logger.info(f"Saving quarantined rows Parquet to: {resolved_quarantine_dir}")
+            os.makedirs(resolved_quarantine_dir, exist_ok=True)
+            df_quarantine.write.format("parquet") \
+                .option("compression", "snappy") \
+                .mode("overwrite") \
+                .save(resolved_quarantine_dir)
 
         
         # 2. Đồng bộ đặc trưng phần cứng: RAM & Ổ cứng (SSD, HDD, Dual Drive)
