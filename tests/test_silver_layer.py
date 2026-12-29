@@ -80,6 +80,8 @@ def test_process_silver_layer_pipeline():
             "touch_sensitive",
             "is_repaired",
             "region_group",
+            "contradiction_flags",
+            "is_severe_conflict",
         ]:
             assert expected_col in added_columns, f"Cột {expected_col} chưa được thêm vào Silver DataFrame"
 
@@ -398,3 +400,37 @@ def test_ram_whitelist_validation():
     assert 3 not in filtered
     assert 7 not in filtered
     assert 10 not in filtered
+
+
+def test_apple_m_pattern_rejects_m2_storage_capacity_phrases():
+    apple_re = to_python_re(silver_patterns.APPLE_M_PATTERN)
+    assert apple_re.search("dell latitude 7490 i5 ram 8gb ổ m2 256gb") is None
+    assert apple_re.search("hp elitebook 840 g6 chuẩn m2 512gb") is None
+    assert apple_re.search("lenovo thinkpad m2 256gb") is None
+    assert apple_re.search("dell xps cổng m2 1tb") is None
+    assert apple_re.search("hp probook sata m2 512gb") is None
+    # True Apple M listings without storage unit glued to M2 still match
+    assert apple_re.search("bán macbook air m2 ram 8gb 256gb") is not None
+    assert apple_re.search("mac m2 8gb/256gb chính hãng") is not None
+
+
+def test_non_sale_and_explicit_title_ram_patterns():
+    non_sale_re = to_python_re(silver_patterns.NON_SALE_OR_BROKEN_PATTERN)
+    ram_title_re = to_python_re(silver_patterns.RAM_EXPLICIT_TITLE_PATTERN)
+
+    assert non_sale_re.search("bán xác macbook pro m1 bể màn giá rẻ") is not None
+    assert non_sale_re.search("gaming rtx 4060 trả góp đưa trước 2tr nhận máy") is not None
+    assert non_sale_re.search("cho thuê laptop sự kiện") is not None
+    assert non_sale_re.search("bán laptop cũ hỗ trợ trả góp qua thẻ") is None
+
+    m_ram = ram_title_re.search("dell vostro i5-1135g7 ram 16gb ssd 512gb")
+    assert m_ram is not None
+    assert "16" in [g for g in m_ram.groups() if g]
+
+    m_ram_slash = ram_title_re.search("macbook air m2 16gb/512gb keng")
+    assert m_ram_slash is not None
+    assert "16" in [g for g in m_ram_slash.groups() if g]
+
+    m_ram_suffix = ram_title_re.search("thinkpad t14 32gb ram")
+    assert m_ram_suffix is not None
+    assert "32" in [g for g in m_ram_suffix.groups() if g]

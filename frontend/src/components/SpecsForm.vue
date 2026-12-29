@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import {
   AlertCircle,
+  AlertTriangle,
   Calculator,
   Check,
   ChevronDown,
@@ -29,6 +30,7 @@ import type {
   CpuOptionGroup,
   GpuOptionGroup,
   SeriesSelectOption,
+  SoftWarningItem,
 } from "@/utils/cascading";
 import {
   formatStorageGb,
@@ -43,8 +45,13 @@ const props = defineProps<{
   hasBrandSeries: boolean;
   cpuGroups: CpuOptionGroup[];
   gpuGroups: GpuOptionGroup[];
+  ramOptions: number[];
+  cpuGenMax: number;
   isCpuGenLocked: boolean;
   isGpuLocked: boolean;
+  isTouchLocked: boolean;
+  isHddLocked: boolean;
+  formWarnings: SoftWarningItem[];
   parsedAskingPrice: ParsedAskingPrice;
   submitError: NormalizedApiError | null;
   isSubmitting: boolean;
@@ -243,14 +250,14 @@ function onScreenInput(event: Event) {
               Cố định theo chip
             </span>
             <span v-else class="text-[11px] font-medium text-slate-500">
-              1 – 16
+              1 – {{ cpuGenMax }}
             </span>
           </div>
           <input
             id="field-cpu-gen"
             type="number"
             min="1"
-            max="16"
+            :max="cpuGenMax"
             step="1"
             :value="form.cpu_gen"
             :disabled="isCpuGenLocked"
@@ -312,7 +319,7 @@ function onScreenInput(event: Event) {
             @change="emit('updateRam', Number(($event.target as HTMLSelectElement).value))"
           >
             <option
-              v-for="gb in taxonomy.ram_options_gb"
+              v-for="gb in ramOptions"
               :key="gb"
               :value="gb"
             >
@@ -459,7 +466,8 @@ function onScreenInput(event: Event) {
               type="button"
               :data-testid="`toggle-${item.key}`"
               :aria-pressed="form[item.key]"
-              class="inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-semibold transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700"
+              :disabled="item.key === 'is_touch' && isTouchLocked"
+              class="inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-semibold transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-700 disabled:cursor-not-allowed disabled:border-slate-200 disabled:bg-slate-100 disabled:text-slate-400"
               :class="
                 form[item.key]
                   ? item.isNegative
@@ -547,7 +555,8 @@ function onScreenInput(event: Event) {
             <select
               id="field-hdd"
               :value="form.hdd_gb"
-              class="tabular-nums w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs font-medium text-slate-900 focus:border-teal-700 focus:outline-none focus:ring-2 focus:ring-teal-700/20 sm:text-sm"
+              :disabled="isHddLocked"
+              class="tabular-nums w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs font-medium text-slate-900 focus:border-teal-700 focus:outline-none focus:ring-2 focus:ring-teal-700/20 disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-500 sm:text-sm"
               @change="
                 emit(
                   'updateHdd',
@@ -638,6 +647,22 @@ function onScreenInput(event: Event) {
         <AlertCircle class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
         <span>{{ parsedAskingPrice.error }}</span>
       </p>
+    </div>
+
+    <!-- Soft Contradiction Warnings (Advisory Only) -->
+    <div
+      v-if="formWarnings.length > 0"
+      data-testid="soft-contradiction-warnings"
+      role="status"
+      aria-live="polite"
+      class="mt-4 flex items-start gap-2.5 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950 sm:text-sm"
+    >
+      <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-amber-600" aria-hidden="true" />
+      <ul class="space-y-1">
+        <li v-for="warning in formWarnings" :key="warning.code" class="font-medium">
+          {{ warning.message }}
+        </li>
+      </ul>
     </div>
 
     <!-- Submission API Error Banner -->

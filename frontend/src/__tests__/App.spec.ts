@@ -192,4 +192,22 @@ describe("App 4-Block Integration Flow", () => {
     await genInput.trigger("change");
     expect(el.value).toBe("12");
   });
+
+  it("shows amber soft-contradiction warning banner when Like New and Repaired are both enabled", async () => {
+    mockFetchHandlers({ healthStatus: 200, modelLoaded: true });
+    const wrapper = mount(App);
+    await flushPromises();
+
+    expect(wrapper.find("[data-testid='soft-contradiction-warnings']").exists()).toBe(false);
+
+    await wrapper.get("[data-testid='condition-drawer-toggle']").trigger("click");
+    await wrapper.get("[data-testid='toggle-is_like_new']").trigger("click");
+    await wrapper.get("[data-testid='toggle-is_repaired']").trigger("click");
+
+    const warningBanner = wrapper.get("[data-testid='soft-contradiction-warnings']");
+    expect(warningBanner.text()).toContain("Like New");
+    expect(warningBanner.text()).toContain("Đã sửa chữa");
+    // Soft warnings are advisory only; submit remains enabled
+    expect((wrapper.get("[data-testid='submit-btn']").element as HTMLButtonElement).disabled).toBe(false);
+  });
 });

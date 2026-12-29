@@ -20,6 +20,7 @@ from prometheus_client import CONTENT_TYPE_LATEST
 from serving.metrics import MonitoringState, status_class_for
 from serving.schemas import (
     TAXONOMY_VERSION,
+    ContradictionIssueItem,
     HealthResponse,
     MetadataResponse,
     MonitoringSummaryResponse,
@@ -28,6 +29,7 @@ from serving.schemas import (
     PredictionRequest,
     PredictionResponse,
     TaxonomyResponse,
+    ValidationDiagnosticsResponse,
     get_ui_taxonomy,
 )
 from src.ml.artifacts import load_reference_profile
@@ -35,6 +37,7 @@ from src.ml.predictor import LaptopPricePredictor
 from src.monitoring.config import MonitoringConfig
 from src.monitoring.structured_logger import bind_log_context
 from src.utils.logger import get_logger
+from src.validation.input_consistency import evaluate_online_input
 
 logger = get_logger("serving.app")
 
@@ -297,6 +300,27 @@ async def monitoring_summary(request: Request) -> MonitoringSummaryResponse:
     return MonitoringSummaryResponse(**monitoring.build_summary())
 
 
+@app.post("/api/v1/predictions/validate", response_model=ValidationDiagnosticsResponse, tags=["Predictions"])
+async def validate_prediction_input(payload: dict) -> ValidationDiagnosticsResponse:
+    """Return structured hard contradiction errors and soft warnings without raising HTTP 422."""
+    issues = evaluate_online_input(payload)
+    hard_errors = [
+        ContradictionIssueItem(code=i.code, tier=i.tier, field=i.field, message=i.message)
+        for i in issues
+        if i.tier == "hard"
+    ]
+    soft_warnings = [
+        ContradictionIssueItem(code=i.code, tier=i.tier, field=i.field, message=i.message)
+        for i in issues
+        if i.tier == "soft"
+    ]
+    return ValidationDiagnosticsResponse(
+        valid=len(hard_errors) == 0,
+        hard_errors=hard_errors,
+        soft_warnings=soft_warnings,
+    )
+
+
 @app.post("/api/v1/predictions", response_model=PredictionResponse, tags=["Predictions"])
 async def predict_price(
     payload: PredictionRequest,
@@ -305,6 +329,15 @@ async def predict_price(
 ) -> PredictionResponse:
     """Predict laptop price and fair price range from structured taxonomy specs."""
     predictor = _get_predictor(request)
+    soft_warnings = payload.get_soft_warnings()
+    if soft_warnings:
+        warning_codes = ",".join(w.code for w in soft_warnings)
+        response.headers["X-Input-Warnings"] = warning_codes
+        logger.warning(
+            "Prediction input soft contradictions detected (request_id=%s): %s",
+            getattr(request.state, "request_id", None),
+            warning_codes,
+        )
     gold_features = payload.to_gold_features()
     t0 = time.perf_counter()
     try:

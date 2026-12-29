@@ -19,8 +19,13 @@ const {
   hasBrandSeries,
   cpuGroups,
   gpuGroups,
+  ramOptions,
+  cpuGenBounds,
   isGpuLocked,
   isCpuGenLocked,
+  isTouchLocked,
+  isHddLocked,
+  formWarnings,
   parsedAskingPrice,
   isDirtySinceSubmit,
   submittedDealAssessment,
@@ -95,8 +100,13 @@ async function handleSubmit() {
             :has-brand-series="hasBrandSeries"
             :cpu-groups="cpuGroups"
             :gpu-groups="gpuGroups"
+            :ram-options="ramOptions"
+            :cpu-gen-max="cpuGenBounds.max"
             :is-cpu-gen-locked="isCpuGenLocked"
             :is-gpu-locked="isGpuLocked"
+            :is-touch-locked="isTouchLocked"
+            :is-hdd-locked="isHddLocked"
+            :form-warnings="formWarnings"
             :parsed-asking-price="parsedAskingPrice"
             :submit-error="submitError"
             :is-submitting="isSubmitting"

@@ -9,6 +9,14 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from src.validation.input_consistency import (
+    NON_LAPTOP_CATEGORIES,
+    NON_LAPTOP_RESOLUTIONS,
+    ContradictionIssue,
+    evaluate_online_input,
+    resolve_cpu_gen_rule,
+)
+
 _DEFAULT_DICT_PATH = Path(__file__).resolve().parent.parent / "docs" / "taxonomy_dictionary.json"
 
 
@@ -29,15 +37,18 @@ def _make_int_enum(name: str, values: list[int]) -> type[IntEnum]:
     return IntEnum(name, {f"V_{v}": v for v in values})
 
 
-_NON_LAPTOP_CATEGORIES = frozenset({"Monitor", "Mini PC", "Workstation PC", "All-in-One"})
+_NON_LAPTOP_CATEGORIES = NON_LAPTOP_CATEGORIES
 _LAPTOP_SERIES = [
     s for s in _TAXONOMY["series"] if s.get("category") not in _NON_LAPTOP_CATEGORIES
+]
+_LAPTOP_RESOLUTIONS = [
+    r for r in _TAXONOMY["resolution"]["standards"] if r["canonical_name"] not in NON_LAPTOP_RESOLUTIONS
 ]
 
 BrandEnum = _make_str_enum("BrandEnum", [b["canonical_name"] for b in _TAXONOMY["brands"]])
 SeriesEnum = _make_str_enum("SeriesEnum", [s["canonical_name"] for s in _LAPTOP_SERIES])
 CpuTierEnum = _make_str_enum("CpuTierEnum", [t["canonical_name"] for t in _TAXONOMY["cpu"]["tiers"]])
-ResolutionEnum = _make_str_enum("ResolutionEnum", [r["canonical_name"] for r in _TAXONOMY["resolution"]["standards"]])
+ResolutionEnum = _make_str_enum("ResolutionEnum", [r["canonical_name"] for r in _LAPTOP_RESOLUTIONS])
 
 _DEDICATED_GPUS = [g["canonical_name"] for g in _TAXONOMY["gpu"]["dedicated_chips"]]
 _INTEGRATED_GPUS = [g["canonical_name"] for g in _TAXONOMY["gpu"]["integrated_chips"]]
@@ -135,27 +146,35 @@ class PredictionRequest(BaseModel):
     is_repaired: bool = False
     seller_sold_count: int = Field(default=0, ge=0)
 
+    def _to_consistency_dict(self) -> dict[str, Any]:
+        return {
+            "brand": self.brand.value,
+            "series": self.series.value if self.series is not None else None,
+            "cpu_tier": self.cpu_tier.value,
+            "cpu_gen": self.cpu_gen,
+            "gpu_chip": self.gpu_chip.value,
+            "ram_gb": int(self.ram_gb),
+            "ssd_gb": int(self.ssd_gb),
+            "hdd_gb": int(self.hdd_gb),
+            "screen_size_inch": float(self.screen_size_inch),
+            "resolution": self.resolution.value,
+            "touch_sensitive": self.touch_sensitive,
+            "has_warranty": bool(self.has_warranty),
+            "has_bundle": bool(self.has_bundle),
+            "is_like_new": bool(self.is_like_new),
+            "is_repaired": bool(self.is_repaired),
+        }
+
+    def get_soft_warnings(self) -> list[ContradictionIssue]:
+        """Return non-blocking semantic/era contradiction warnings for this request."""
+        return [i for i in evaluate_online_input(self._to_consistency_dict()) if i.tier == "soft"]
+
     @model_validator(mode="after")
     def _validate_hardware_compatibility(self) -> "PredictionRequest":
-        if self.series is not None:
-            expected_brand = _SERIES_META[self.series.value]["brand"]
-            if self.brand.value != expected_brand:
-                raise ValueError(
-                    f"Series '{self.series.value}' belongs to brand '{expected_brand}', not '{self.brand.value}'."
-                )
-
-        cpu_brand = _CPU_TIER_BRAND.get(self.cpu_tier.value)
-        is_apple = self.brand.value == "Apple"
-        if is_apple:
-            if cpu_brand in {"AMD", "Qualcomm"}:
-                raise ValueError(f"Apple laptops do not use {cpu_brand} CPU '{self.cpu_tier.value}'.")
-            if self.gpu_chip.value in _DEDICATED_GPU_SET:
-                raise ValueError(f"Apple laptops do not use discrete GPU '{self.gpu_chip.value}'.")
-        else:
-            if cpu_brand == "Apple":
-                raise ValueError(f"CPU '{self.cpu_tier.value}' is exclusive to Apple laptops.")
-            if self.gpu_chip.value == "Apple Silicon GPU":
-                raise ValueError("GPU 'Apple Silicon GPU' is exclusive to Apple laptops.")
+        hard_errors = [i for i in evaluate_online_input(self._to_consistency_dict()) if i.tier == "hard"]
+        if hard_errors:
+            first = hard_errors[0]
+            raise ValueError(f"[{first.code}] {first.message}")
         return self
 
     def to_gold_features(self) -> dict[str, Any]:
@@ -165,6 +184,13 @@ class PredictionRequest(BaseModel):
             self.cpu_gen,
             vendor_hint=_CPU_TIER_BRAND.get(self.cpu_tier.value),
         )
+        if (
+            self.brand.value == "Apple"
+            and self.cpu_gen is None
+            and cpu_vendor == "intel"
+            and re.match(r"^core\s*i[3579]$", self.cpu_tier.value.lower())
+        ):
+            cpu_gen_val = 10.0
         gpu_type, gpu_family, gpu_tier = _map_gpu_specs(self.gpu_chip.value)
         series_val = self.series.value if self.series is not None else "unknown"
         device_category = _SERIES_META[series_val]["category"] if self.series is not None else "unknown"
@@ -241,6 +267,19 @@ class MonitoringSummaryResponse(BaseModel):
     recent_alerts: list[dict[str, Any]] = Field(default_factory=list)
 
 
+class ContradictionIssueItem(BaseModel):
+    code: str
+    tier: Literal["hard", "soft"]
+    field: str
+    message: str
+
+
+class ValidationDiagnosticsResponse(BaseModel):
+    valid: bool
+    hard_errors: list[ContradictionIssueItem] = Field(default_factory=list)
+    soft_warnings: list[ContradictionIssueItem] = Field(default_factory=list)
+
+
 class CpuTierOption(BaseModel):
     name: str
     brand: str
@@ -267,11 +306,7 @@ class TaxonomyResponse(BaseModel):
 
 
 def _resolve_cpu_gen_rule(name: str, brand: str) -> tuple[int | None, int]:
-    low = name.lower()
-    default_gen = int(_map_cpu_specs(name, None, brand)[2])
-    if re.match(r"^core\s*i[3579]$", low) or re.match(r"^ryzen\s*[3579]$", low):
-        return None, default_gen
-    return default_gen, default_gen
+    return resolve_cpu_gen_rule(name, brand)
 
 
 def get_ui_taxonomy() -> TaxonomyResponse:
@@ -302,6 +337,6 @@ def get_ui_taxonomy() -> TaxonomyResponse:
         hdd_options_gb=[0, 250, 320, 500, 1000, 1024, 2048],
         resolutions=[
             ResolutionOption(name=r["canonical_name"], pixels=r["pixels"])
-            for r in _TAXONOMY["resolution"]["standards"]
+            for r in _LAPTOP_RESOLUTIONS
         ],
     )
