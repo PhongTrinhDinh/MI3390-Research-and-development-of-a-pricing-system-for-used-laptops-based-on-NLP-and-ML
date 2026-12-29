@@ -1,7 +1,7 @@
 # Default-deny everything (blocks data/, .venv/, .git/, .env, crawler/, models/transformers/, logs/)
 *
 
-# Allowlist only Serving runtime files
+# Allowlist only Serving runtime files and Frontend build inputs
 !requirements-serving.txt
 !serving/
 !serving/*.py
@@ -22,7 +22,12 @@
 !models/pricing/latest/.gitkeep
 !models/pricing/latest/catboost_model.cbm
 !models/pricing/latest/metadata.json
+!frontend/
 
-# Exclude Python bytecode caches
+# Exclude frontend local install/build caches and Python bytecode caches
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+frontend/coverage/
 **/__pycache__/
 **/*.py[cod]

@@ -10,11 +10,8 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.responses import RedirectResponse
-import gradio as gr
+from fastapi.responses import FileResponse, JSONResponse
 
-from src.ml.predictor import LaptopPricePredictor
-from src.utils.logger import get_logger
 from serving.schemas import (
     TAXONOMY_VERSION,
     HealthResponse,
@@ -24,9 +21,12 @@ from serving.schemas import (
     TaxonomyResponse,
     get_ui_taxonomy,
 )
-from serving.ui import create_gradio_app
+from src.ml.predictor import LaptopPricePredictor
+from src.utils.logger import get_logger
 
 logger = get_logger("serving.app")
+
+_DEFAULT_FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
 
 
 def _resolve_model_dir() -> Path:
@@ -34,6 +34,11 @@ def _resolve_model_dir() -> Path:
     if explicit:
         return Path(explicit)
     return Path(os.getenv("MODEL_PRICING_DIR", "./models/pricing")) / "latest"
+
+
+def _resolve_frontend_dist() -> Path:
+    explicit = os.getenv("SERVING_FRONTEND_DIST_DIR")
+    return (Path(explicit) if explicit else _DEFAULT_FRONTEND_DIST).resolve()
 
 
 _MODEL_ARTIFACT_FILES: tuple[str, ...] = ("catboost_model.cbm", "metadata.json")
@@ -163,10 +168,48 @@ async def get_taxonomy() -> TaxonomyResponse:
     return get_ui_taxonomy()
 
 
-@app.get("/", include_in_schema=False)
-async def root_redirect() -> RedirectResponse:
-    return RedirectResponse(url="/ui")
+_SPA_INDEX_HEADERS: dict[str, str] = {"Cache-Control": "no-cache"}
 
 
-gradio_demo = create_gradio_app(app)
-app = gr.mount_gradio_app(app, gradio_demo, path="/ui")
+@app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False, response_model=None)
+async def serve_spa_root() -> Response:
+    """Serve the compiled Vue SPA entrypoint at /."""
+    try:
+        index_file = _resolve_frontend_dist() / "index.html"
+        is_ready = index_file.is_file()
+    except (OSError, ValueError):
+        is_ready = False
+    if is_ready:
+        return FileResponse(index_file, headers=_SPA_INDEX_HEADERS)
+    return JSONResponse(
+        status_code=404,
+        content={"detail": "Frontend SPA build not found. Run 'npm run build' in frontend/."},
+    )
+
+
+@app.api_route("/{asset_path:path}", methods=["GET", "HEAD"], include_in_schema=False, response_model=None)
+async def serve_spa_assets(asset_path: str) -> Response:
+    """Serve built static assets from frontend/dist and SPA client routes without shadowing /api."""
+    if asset_path == "api" or asset_path.startswith("api/"):
+        raise HTTPException(status_code=404, detail="Not Found")
+
+    try:
+        dist_dir = _resolve_frontend_dist()
+        if not dist_dir.is_dir():
+            raise HTTPException(status_code=404, detail="Not Found")
+
+        candidate = (dist_dir / asset_path).resolve()
+        if not candidate.is_relative_to(dist_dir):
+            raise HTTPException(status_code=404, detail="Not Found")
+
+        if candidate.is_file():
+            headers = _SPA_INDEX_HEADERS if candidate.name == "index.html" else None
+            return FileResponse(candidate, headers=headers)
+
+        index_file = dist_dir / "index.html"
+        if index_file.is_file() and "." not in Path(asset_path).name:
+            return FileResponse(index_file, headers=_SPA_INDEX_HEADERS)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail="Not Found") from exc
+
+    raise HTTPException(status_code=404, detail="Not Found")

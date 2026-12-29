@@ -72,3 +72,12 @@ desktop.ini
 *.pid
 *.sock
 docker-compose.override.yml
+
+# Frontend dependencies and build artifacts
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+frontend/coverage/
+
+# Local agent skills/config
+.agents/
