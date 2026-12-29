@@ -52,7 +52,9 @@ def test_run_training_pipeline_end_to_end(tmp_path):
     assert report["status"] == "SUCCESS"
     assert (model_dir / "latest" / "catboost_model.cbm").exists()
     assert (model_dir / "latest" / "metadata.json").exists()
+    assert (model_dir / "latest" / "reference_profile.json").exists()
     assert "test_metrics" in report
+    assert "interval_coverage" in report["test_metrics"]
     _, meta = load_model_artifacts(str(model_dir / "latest"))
     assert set(meta["schema"]["numeric_defaults"].keys()) == set(NUMERIC_COLS)
     assert "calibration" in meta

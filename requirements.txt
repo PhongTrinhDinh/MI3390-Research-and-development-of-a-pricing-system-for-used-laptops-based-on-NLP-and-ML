@@ -20,6 +20,8 @@ fastapi
 uvicorn[standard]
 httpx
 boto3
+prometheus-client>=0.20.0,<1.0.0
+psutil>=6.0.0,<8.0.0
 
 # Testing
 pytest

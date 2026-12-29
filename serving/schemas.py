@@ -215,6 +215,32 @@ class MetadataResponse(BaseModel):
     test_metrics: dict[str, Any] = Field(default_factory=dict)
 
 
+class PredictionFeedbackRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    prediction_id: str = Field(..., min_length=4, max_length=64)
+    actual_price_vnd: int = Field(..., ge=500_000, le=200_000_000)
+    notes: str | None = Field(default=None, max_length=256)
+
+
+class PredictionFeedbackResponse(BaseModel):
+    prediction_id: str
+    predicted_price_vnd: int
+    actual_price_vnd: int
+    abs_error_vnd: int
+    ape: float
+    within_fair_range: bool
+    rolling_metrics: dict[str, Any] = Field(default_factory=dict)
+
+
+class MonitoringSummaryResponse(BaseModel):
+    status: Literal["healthy", "warning", "critical", "degraded", "insufficient_data"]
+    operational: dict[str, Any] = Field(default_factory=dict)
+    drift: dict[str, Any] = Field(default_factory=dict)
+    accuracy: dict[str, Any] = Field(default_factory=dict)
+    recent_alerts: list[dict[str, Any]] = Field(default_factory=list)
+
+
 class CpuTierOption(BaseModel):
     name: str
     brand: str

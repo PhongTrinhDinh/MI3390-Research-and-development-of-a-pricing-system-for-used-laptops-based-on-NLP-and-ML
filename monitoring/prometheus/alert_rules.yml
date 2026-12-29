@@ -1,0 +1,116 @@
+groups:
+  - name: laptop_pricing_operational_alerts
+    rules:
+      - alert: ServiceDegradedModelUnloaded
+        expr: ml_model_loaded == 0
+        for: 1m
+        labels:
+          severity: page
+          category: operational
+        annotations:
+          summary: "Laptop pricing model is not loaded (degraded 503 mode)."
+          description: "ml_model_loaded has been 0 for over 1 minute on {{ $labels.instance }}."
+          runbook_url: "docs/runbooks/operational_alerts.md#servicedegradedmodelunloaded"
+
+      - alert: LowHttp2xxSuccessRate
+        expr: |
+          (
+            sum(rate(http_requests_total{status_class="2xx"}[5m]))
+            /
+            clamp_min(sum(rate(http_requests_total[5m])), 0.001)
+          ) < 0.95
+          and sum(rate(http_requests_total[5m])) > 0.05
+          or
+          (
+            sum(rate(http_requests_total{status_class="5xx"}[5m]))
+            /
+            clamp_min(sum(rate(http_requests_total[5m])), 0.001)
+          ) > 0.01
+        for: 5m
+        labels:
+          severity: page
+          category: operational
+        annotations:
+          summary: "HTTP 2xx success rate dropped below 95% (or 5xx > 1%)."
+          description: "Check access.jsonl using request_id to distinguish 422 client errors from 5xx/503 server failures."
+          runbook_url: "docs/runbooks/operational_alerts.md#lowhttp2xxsuccessrate"
+
+      - alert: HighApiLatencyP99
+        expr: |
+          histogram_quantile(0.99, sum(rate(http_request_duration_seconds_bucket[5m])) by (le)) > 1.0
+        for: 5m
+        labels:
+          severity: page
+          category: operational
+        annotations:
+          summary: "API p99 latency exceeded 1.0s over 5m."
+          description: "Inspect ml_inference_duration_seconds vs HTTP overhead and CPU saturation."
+          runbook_url: "docs/runbooks/operational_alerts.md#highapilatencyp99"
+
+      - alert: HighSystemResourceSaturation
+        expr: system_memory_usage_ratio > 0.85 or system_disk_usage_ratio > 0.85
+        for: 10m
+        labels:
+          severity: ticket
+          category: operational
+        annotations:
+          summary: "Memory or disk usage exceeded 85% for 10m."
+          description: "Check log rotation, Prometheus TSDB volume, and container RSS usage."
+          runbook_url: "docs/runbooks/operational_alerts.md#highsystemresourcesaturation"
+
+  - name: laptop_pricing_ml_drift_alerts
+    rules:
+      - alert: CriticalFeatureDataDrift
+        expr: |
+          ml_feature_drift_psi{feature=~"ram_gb_imputed|ssd_gb_imputed|cpu_gen_imputed"} >= 0.25
+          or ml_drifted_features_ratio >= 0.30
+        for: 5m
+        labels:
+          severity: page
+          category: data_drift
+        annotations:
+          summary: "Critical Gold feature covariate drift detected."
+          description: "PSI >= 0.25 on a top critical feature or >= 30% of all 23 features drifted."
+          runbook_url: "docs/runbooks/data_and_concept_drift.md#criticalfeaturedatadrift"
+
+      - alert: RawInputValidationOrUnknownSpike
+        expr: |
+          (
+            sum(rate(ml_raw_validation_errors_total[5m]))
+            /
+            clamp_min(sum(rate(http_requests_total{route="/api/v1/predictions"}[5m])), 0.001)
+          ) > 0.20
+          and sum(rate(http_requests_total{route="/api/v1/predictions"}[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: ticket
+          category: raw_input
+        annotations:
+          summary: "High 422 validation error rate on prediction requests (> 20%)."
+          description: "Check ml_raw_validation_errors_total by error_location and taxonomy drift."
+          runbook_url: "docs/runbooks/data_and_concept_drift.md#rawinputvalidationorunknownspike"
+
+      - alert: PredictionDistributionShift
+        expr: ml_prediction_drift_psi >= 0.25
+        for: 5m
+        labels:
+          severity: ticket
+          category: prediction_drift
+        annotations:
+          summary: "Prediction distribution PSI exceeded 0.25."
+          description: "Model outputs shifted significantly vs training baseline (possible market shift or input drift)."
+          runbook_url: "docs/runbooks/data_and_concept_drift.md#predictiondistributionshift"
+
+      - alert: ModelAccuracyDegradation
+        expr: |
+          ml_accuracy_metric{metric="r2_log", source!="baseline"} < 0.75
+          or ml_accuracy_metric{metric="mape_vnd", source!="baseline"} > 0.35
+          or ml_accuracy_metric{metric="interval_coverage", source!="baseline"} < 0.65
+        for: 5m
+        labels:
+          severity: page
+          category: accuracy
+        annotations:
+          summary: "Model accuracy degraded against ground-truth thresholds."
+          description: "r2_log < 0.75, mape_vnd > 0.35, or 80% fair-price interval coverage < 0.65."
+          runbook_url: "docs/runbooks/data_and_concept_drift.md#modelaccuracydegradation"
